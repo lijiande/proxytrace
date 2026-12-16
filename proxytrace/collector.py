@@ -21,8 +21,9 @@ DIRECT_NODES = {"DIRECT", "REJECT", "REJECT-DROP", "REJECT-NO-DROP", "DROP", "PA
 _mutex_handle = None
 
 
-def _today():
-    return datetime.datetime.now().strftime("%Y-%m-%d")
+def _local_hour():
+    now = datetime.datetime.now()
+    return now.date().isoformat(), now.hour
 
 
 def acquire_single_instance(name="ProxyTraceCollector"):
@@ -54,12 +55,11 @@ def _extract(conn):
     return host, process, node, policy, proxied
 
 
-def _flush(storage, agg, process_paths):
-    rows = [
-        (date, host, process, node, policy, proxied, up, down, cn)
-        for (date, host, process, node, policy, proxied), (up, down, cn) in agg.items()
-    ]
-    storage.upsert_batch(rows, process_paths)
+def _flush(storage, agg, process_paths, observed_hours):
+    hourly_rows = [(*key, *values) for key, values in agg.items()]
+    daily_rows = ((row[0], *row[2:]) for row in hourly_rows)
+    storage.upsert_batch(daily_rows, process_paths, hourly_rows=hourly_rows,
+                         observed_hours=observed_hours)
 
 
 def run(stop_event=None, single_instance=True):
@@ -97,9 +97,11 @@ def run(stop_event=None, single_instance=True):
 
     client = MihomoClient(cfg)
 
-    prev = {}   # 连接 id -> (上次 upload, 上次 download)
-    agg = {}    # (date, host, process, node, policy, proxied) -> [up, down, conns]
+    prev = None   # 首个快照只记录基线，后续按连接 id 计算增量
+    agg = {}      # (date, hour, host, process, node, policy, proxied) -> [up, down, conns]
     process_paths = set()
+    observed_hours = set()
+    last_hour = None
 
     print(f"[collector] 启动 | 传输={client.transport} | 数据库={db_path}")
     connected = None
@@ -120,7 +122,11 @@ def run(stop_event=None, single_instance=True):
             stop_event.wait(max(poll_interval, 2.0))
             continue
 
-        date = _today()
+        hour_key = _local_hour()
+        if hour_key != last_hour:
+            observed_hours.add(hour_key)
+            last_hour = hour_key
+        starting = prev is None
         seen = {}
         for c in data.get("connections") or []:
             cid = c.get("id")
@@ -129,7 +135,7 @@ def run(stop_event=None, single_instance=True):
             up = int(c.get("upload", 0) or 0)
             down = int(c.get("download", 0) or 0)
             seen[cid] = (up, down)
-            p = prev.get(cid)
+            p = (up, down) if starting else prev.get(cid)
             if p is None:
                 d_up, d_down, is_new = up, down, True
             else:
@@ -140,13 +146,15 @@ def run(stop_event=None, single_instance=True):
                 if d_down < 0:
                     d_down = down
                 is_new = False
-            if not is_new and d_up == 0 and d_down == 0:
+            if not starting and not is_new and d_up == 0 and d_down == 0:
                 continue
             host, process, node, policy, proxied = _extract(c)
             path = (c.get("metadata") or {}).get("processPath")
             if process != "(unknown)" and path:
                 process_paths.add((process, path))
-            key = (date, host, process, node, policy, proxied)
+            if starting:
+                continue
+            key = (*hour_key, host, process, node, policy, proxied)
             a = agg.get(key)
             if a is None:
                 a = [0, 0, 0]
@@ -158,17 +166,18 @@ def run(stop_event=None, single_instance=True):
         prev = seen  # 仅保留当前快照中的连接，关闭的连接其最后增量已计入
 
         now = time.time()
-        if agg and now - last_flush >= flush_interval:
-            _flush(storage, agg, process_paths)
-            agg = {}
+        if (agg or observed_hours) and now - last_flush >= flush_interval:
+            _flush(storage, agg, process_paths, observed_hours)
+            agg.clear()
             process_paths.clear()
+            observed_hours.clear()
             last_flush = now
 
         sleep_for = poll_interval - (time.time() - loop_start)
         if sleep_for > 0:
             stop_event.wait(sleep_for)
 
-    if agg:
-        _flush(storage, agg, process_paths)
+    if agg or observed_hours:
+        _flush(storage, agg, process_paths, observed_hours)
     storage.close()
     print("[collector] 已停止。")

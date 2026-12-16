@@ -21,7 +21,7 @@ PAGE = r"""<!DOCTYPE html>
 <title>ProxyTrace · 代理流量去向</title>
 <style>
   :root { --bg:#0f1419; --card:#1a2230; --line:#2a3343; --fg:#e6edf3; --mut:#8b97a7;
-          --bar:#3b82f6; --accent:#60a5fa; }
+          --bar:#3b82f6; --direct:#34b488; --accent:#60a5fa; }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--fg);
          font-family:"Microsoft YaHei","Segoe UI",system-ui,sans-serif; font-size:14px; }
@@ -46,6 +46,46 @@ PAGE = r"""<!DOCTYPE html>
   .seg button.active { background:var(--accent); color:#001; font-weight:600; }
   .summary { display:flex; flex-wrap:wrap; gap:18px; margin-bottom:14px; color:var(--mut); }
   .summary b { color:var(--fg); }
+  .trends { margin:16px 0 20px; padding:14px 0; border-block:1px solid var(--line); }
+  .trend-toolbar, .trend-heading { display:flex; align-items:center; justify-content:space-between;
+                                   flex-wrap:wrap; gap:8px 12px; }
+  .trend-toolbar h2 { font-size:16px; margin:0; }
+  .trend-filters { display:flex; align-items:center; flex-wrap:wrap; gap:8px 16px; min-width:0; }
+  .trend-filters label { display:flex; align-items:center; gap:8px; min-width:0; color:var(--mut); }
+  #trend-key { width:min(17em, 52vw); min-width:0; text-overflow:ellipsis; }
+  .trend-legend { display:flex; gap:12px; color:var(--mut); font-size:12px; }
+  .trend-legend span::before { content:""; display:inline-block; width:8px; height:8px;
+                               border-radius:2px; margin-right:5px; background:var(--series); }
+  .trend-proxy { --series:var(--bar); }
+  .trend-direct { --series:var(--direct); }
+  .trend-grid { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:20px; margin-top:14px; }
+  .trend-panel + .trend-panel { border-left:1px solid var(--line); padding-left:20px; }
+  .trend-heading { min-height:32px; }
+  .trend-heading h3 { margin:0; font-size:14px; }
+  .trend-resolution button { padding:4px 12px; font-size:12px; }
+  .trend-resolution button[aria-pressed="true"] { background:var(--accent); color:#001; font-weight:600; }
+  .trend-readout { margin:6px 0 12px; min-height:1.4em; color:var(--mut); font-size:12px;
+                    font-variant-numeric:tabular-nums; }
+  .trend-plot { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:6px 8px; }
+  .trend-axis { display:flex; flex-direction:column; justify-content:space-between;
+                 text-align:right; color:var(--mut); font-size:11px; font-variant-numeric:tabular-nums; }
+  .trend-bars { position:relative; display:grid; grid-template-columns:repeat(var(--days), minmax(0,1fr));
+                gap:2px; height:126px; border-block:1px solid var(--line); }
+  .trend-bars::before { content:""; position:absolute; top:50%; inset-inline:0;
+                         border-top:1px solid var(--line); pointer-events:none; }
+  .trend-line { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+  .trend-day { position:relative; min-width:0; padding:0; border:0; cursor:pointer;
+                display:flex; flex-direction:column; justify-content:flex-end; background:transparent; }
+  .trend-day:hover, .trend-day:focus-visible { background:rgba(96,165,250,.12); }
+  .trend-day:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; z-index:1; }
+  .trend-day span { width:100%; background:var(--series); }
+  .trend-day[data-recorded="false"]::after { content:""; width:100%; border-bottom:1px dashed var(--mut); }
+  .trend-ticks { grid-column:2; display:flex; justify-content:space-between;
+                 color:var(--mut); font-size:11px; font-variant-numeric:tabular-nums; }
+  @media (max-width:700px) {
+    .trend-grid { grid-template-columns:1fr; gap:12px; }
+    .trend-panel + .trend-panel { border-left:0; border-top:1px solid var(--line); padding:12px 0 0; }
+  }
   table { width:100%; border-collapse:collapse; background:var(--card);
           border:1px solid var(--line); border-radius:10px; overflow:hidden; }
   th, td { padding:9px 12px; text-align:left; border-bottom:1px solid var(--line); }
@@ -92,13 +132,55 @@ PAGE = r"""<!DOCTYPE html>
   </div>
 
   <div class="summary" id="summary"></div>
+  <section class="trends" aria-labelledby="trend-title">
+    <div class="trend-toolbar">
+      <h2 id="trend-title">流量趋势</h2>
+      <div class="trend-filters">
+        <label for="trend-key"><span id="trend-key-label">域名</span>
+          <select id="trend-key" aria-label="趋势对象" disabled><option value="">全部</option></select>
+        </label>
+        <label for="trend-days">按天区间
+          <select id="trend-days">
+            <option value="7">近 7 天</option><option value="14">近 14 天</option><option value="30">近 30 天</option>
+          </select>
+        </label>
+      </div>
+      <div class="trend-legend" role="group" aria-label="图例">
+        <span class="trend-proxy" id="legend-proxy">代理</span>
+        <span class="trend-direct" id="legend-direct">直连</span>
+      </div>
+    </div>
+    <div class="trend-grid">
+      <section class="trend-panel" aria-labelledby="trend-bar-title">
+        <div class="trend-heading"><h3 id="trend-bar-title">每日流量柱状图</h3></div>
+        <p class="trend-readout" id="trend-bar-note" aria-live="polite">正在读取…</p>
+        <div id="trend-bar-chart"></div>
+      </section>
+      <section class="trend-panel" aria-labelledby="trend-line-title">
+        <div class="trend-heading">
+          <h3 id="trend-line-title">流量折线图</h3>
+          <div class="seg trend-resolution" id="trend-resolution" role="group" aria-label="折线图时间粒度">
+            <button type="button" data-resolution="day" aria-pressed="true">天</button>
+            <button type="button" data-resolution="hour" aria-pressed="false">小时</button>
+          </div>
+        </div>
+        <p class="trend-readout" id="trend-line-note" aria-live="polite">正在读取…</p>
+        <div id="trend-line-chart"></div>
+      </section>
+    </div>
+  </section>
   <div id="result"></div>
 </div>
 <div class="overlay" id="overlay">已停止采集，程序已退出。<br>可以关闭此页面了。</div>
 
 <script>
 const $ = (s) => document.querySelector(s);
+const dimNames = {host:"域名", process:"软件", node:"节点", policy:"策略组"};
 let dim = "host", proxied = "all";
+let tableRequest = 0, trendRequest = 0, lineRequest = 0;
+const trendSelections = new Map();
+const trendObservers = new WeakMap();
+let trendDimension = null, trendData = null, lineResolution = "day";
 
 function readFilter(id) {
   try { return localStorage.getItem(`proxytrace.filter.${id}`); }
@@ -128,14 +210,193 @@ async function loadDates() {
 }
 
 async function load() {
+  const request = ++tableRequest;
   const date = $("#date").value;
   const top = $("#top").value || 30;
   try {
     const r = await fetch(`/api/top?date=${date}&dim=${dim}&top=${top}&proxied=${proxied}`);
-    render(await r.json());
+    const data = await r.json();
+    if (request === tableRequest) render(data);
   } catch (e) {
+    if (request !== tableRequest) return;
     $("#result").innerHTML = `<div class="empty">读取数据失败，程序可能已停止。</div>`;
   }
+}
+
+function clearTrend(chart) {
+  trendObservers.get(chart)?.disconnect();
+  trendObservers.delete(chart);
+  chart.replaceChildren();
+}
+
+function observeLines(chart, values, scale, channels) {
+  const canvas = chart.querySelector("canvas");
+  const colors = getComputedStyle(chart);
+  const draw = () => {
+    const width = canvas.clientWidth, height = canvas.clientHeight;
+    if (!width || !height) return;
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * ratio);
+    canvas.height = Math.round(height * ratio);
+    const ctx = canvas.getContext("2d");
+    ctx.scale(ratio, ratio);
+    ctx.lineWidth = 2;
+    ctx.lineJoin = "round";
+    for (const [key, , color] of channels) {
+      ctx.strokeStyle = ctx.fillStyle = colors.getPropertyValue(color).trim();
+      ctx.beginPath();
+      let connected = false;
+      const dots = [];
+      values.forEach((point, i) => {
+        if (!point.recorded) {
+          connected = false;
+          return;
+        }
+        const x = (i + .5) * width / values.length;
+        const y = height - 3 - point[key] / scale * (height - 6);
+        if (connected) ctx.lineTo(x, y);
+        else ctx.moveTo(x, y);
+        connected = true;
+        dots.push([x, y]);
+      });
+      ctx.stroke();
+      for (const [x, y] of dots) {
+        ctx.beginPath();
+        ctx.arc(x, y, 2.5, 0, 2 * Math.PI);
+        ctx.fill();
+      }
+    }
+  };
+  const observer = new ResizeObserver(draw);
+  observer.observe(canvas);
+  trendObservers.set(chart, observer);
+  draw();
+}
+
+function renderTrend(chart, note, rows, series, mode) {
+  const line = mode !== "day-bars";
+  const hourly = mode === "hour-line";
+  const values = rows.map(row => ({
+    date: row.date, recorded: row.recorded,
+    time: hourly ? `${String(row.hour).padStart(2, "0")}:00` : row.date.slice(5),
+    proxy: proxied === "0" ? 0 : row[series][0],
+    direct: proxied === "1" ? 0 : row[series][1],
+  }));
+  const channels = [];
+  if (proxied !== "0") channels.push(["proxy", "代理", "--bar"]);
+  if (proxied !== "1") channels.push(["direct", "直连", "--direct"]);
+  const peak = Math.max(0, ...values.map(point => line ? Math.max(point.proxy, point.direct) : point.proxy + point.direct));
+  const scale = peak || 1;
+  const labels = values.map(point => {
+    const time = hourly ? `${point.date} ${point.time}` : point.date;
+    if (!point.recorded) return `${time} · 暂无采集记录`;
+    const parts = [time, `合计 ${fmt(point.proxy + point.direct)}`];
+    for (const [key, name] of channels) parts.push(`${name} ${fmt(point[key])}`);
+    return parts.join(" · ");
+  });
+  const columns = values.map((point, i) => {
+    const label = escapeHtml(labels[i]);
+    const bars = line ? "" : `
+      <span class="trend-proxy" style="height:${point.proxy / scale * 100}%"></span>
+      <span class="trend-direct" style="height:${point.direct / scale * 100}%"></span>`;
+    return `<button type="button" class="trend-day" data-day="${i}" data-recorded="${point.recorded}"
+                    aria-label="${label}" title="${label}">${bars}</button>`;
+  });
+  const ticks = hourly ? [0, 6, 12, 18, 23] : [0, Math.floor((values.length - 1) / 2), values.length - 1];
+  const tickLabels = ticks.map(i => {
+    const point = values[i];
+    const edge = i === 0 || i === values.length - 1;
+    return hourly && edge ? `${point.date.slice(5)} ${point.time}` : point.time;
+  });
+  clearTrend(chart);
+  chart.innerHTML = `<div class="trend-plot">
+    <div class="trend-axis" aria-hidden="true"><span>${fmt(peak)}</span><span>${peak ? fmt(peak / 2) : ""}</span><span>0</span></div>
+    <div class="trend-bars" style="--days:${values.length}">${columns.join("")}${line ? '<canvas class="trend-line" aria-hidden="true"></canvas>' : ""}</div>
+    <div class="trend-ticks" aria-hidden="true">${tickLabels.map(label => `<span>${escapeHtml(label)}</span>`).join("")}</div>
+  </div>`;
+  const latest = values.map(point => point.recorded).lastIndexOf(true);
+  note.textContent = latest >= 0 ? labels[latest] : (hourly ? "该日暂无小时采集记录" : labels[labels.length - 1]);
+  if (line) observeLines(chart, values, scale, channels);
+  for (const el of chart.querySelectorAll(".trend-day")) {
+    const showPoint = () => { note.textContent = labels[Number(el.dataset.day)]; };
+    el.addEventListener("mouseenter", showPoint);
+    el.addEventListener("focus", showPoint);
+    el.addEventListener("click", showPoint);
+  }
+}
+
+function trendSelection(scope) {
+  const selection = trendSelections.get(scope) ?? readFilter(`trend-selection.${scope}`);
+  if (selection !== null) return selection;
+  const previous = readFilter(`trend-key.${scope}`);
+  return previous === null ? "" : `key:${previous}`;
+}
+
+async function loadTrendLine() {
+  const request = ++lineRequest;
+  if (!trendData) return;
+  const {params, days, series} = trendData;
+  const chart = $("#trend-line-chart"), note = $("#trend-line-note");
+  const hourly = lineResolution === "hour";
+  $("#trend-line-title").textContent = hourly ? "近 24 小时折线图" : "流量折线图";
+  if (!hourly) {
+    renderTrend(chart, note, days, series, "day-line");
+    return;
+  }
+  clearTrend(chart);
+  note.textContent = "正在读取近 24 小时…";
+  const query = new URLSearchParams(params);
+  query.delete("date");
+  query.set("resolution", "rolling-hour");
+  try {
+    const response = await fetch(`/api/trend?${query}`);
+    if (!response.ok) throw new Error("hourly trend request failed");
+    const data = await response.json();
+    if (request === lineRequest) renderTrend(chart, note, data.hours, series, "hour-line");
+  } catch (e) {
+    if (request === lineRequest) note.textContent = "读取小时趋势失败";
+  }
+}
+
+async function loadTrend() {
+  const request = ++trendRequest;
+  ++lineRequest;
+  trendData = null;
+  const keyInput = $("#trend-key");
+  const scope = dim;
+  const params = new URLSearchParams({date: $("#date").value, days: $("#trend-days").value,
+                                    dim: scope, proxied});
+  const selection = trendSelection(scope);
+  if (selection.startsWith("key:")) params.set("key", selection.slice(4));
+  else params.set("selection", "all");
+  if (trendDimension !== scope) keyInput.disabled = true;
+  try {
+    const response = await fetch(`/api/trend?${params}`);
+    if (!response.ok) throw new Error("trend request failed");
+    const data = await response.json();
+    if (request !== trendRequest) return;
+    trendDimension = scope;
+    const series = data.key === null ? "total" : "item";
+    $("#trend-key-label").textContent = dimNames[scope];
+    $("#legend-proxy").hidden = proxied === "0";
+    $("#legend-direct").hidden = proxied === "1";
+    keyInput.replaceChildren(new Option("全部", ""), ...data.keys.map(key => new Option(key || "（空）", `key:${key}`)));
+    keyInput.value = data.key === null ? "" : `key:${data.key}`;
+    keyInput.disabled = false;
+    renderTrend($("#trend-bar-chart"), $("#trend-bar-note"), data.days, series, "day-bars");
+    trendData = {params, days: data.days, series};
+    await loadTrendLine();
+  } catch (e) {
+    if (request !== trendRequest) return;
+    for (const type of ["bar", "line"]) {
+      clearTrend($(`#trend-${type}-chart`));
+      $(`#trend-${type}-note`).textContent = "读取趋势失败";
+    }
+  }
+}
+
+function loadDashboard() {
+  return Promise.all([load(), loadTrend()]);
 }
 
 function render(j) {
@@ -154,7 +415,7 @@ function render(j) {
     return;
   }
   const max = rows[0].total || 1;
-  const dimName = {host:"域名", process:"软件", node:"节点", policy:"策略组"}[dim];
+  const dimName = dimNames[dim];
   let html = `<table><thead><tr>
       <th class="rank">#</th><th>${dimName}</th><th class="barcell">流量占比</th>
       <th class="num">下行</th><th class="num">上行</th><th class="num">合计</th>
@@ -200,7 +461,7 @@ function bindSeg(id, setter) {
     button.onclick = () => {
       select(button);
       saveFilter(id, button.dataset.v);
-      load();
+      loadDashboard();
     };
   });
 }
@@ -213,16 +474,47 @@ for (const id of ["date", "top"]) {
   if (saved !== null) input.value = saved;
   input.addEventListener("change", () => {
     saveFilter(id, input.value);
-    load();
+    if (id === "date") loadDashboard();
+    else load();
   });
 }
+const resolutionButtons = document.querySelectorAll("#trend-resolution button");
+function selectLineResolution(resolution) {
+  lineResolution = resolution === "hour" ? "hour" : "day";
+  for (const button of resolutionButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.resolution === lineResolution));
+  }
+}
+const previousResolution = readFilter("trend-mode") === "hour-line" ? "hour" : "day";
+selectLineResolution(readFilter("trend-line-resolution") ?? previousResolution);
+for (const button of resolutionButtons) {
+  button.addEventListener("click", () => {
+    if (button.dataset.resolution === lineResolution) return;
+    selectLineResolution(button.dataset.resolution);
+    saveFilter("trend-line-resolution", lineResolution);
+    loadTrendLine();
+  });
+}
+const trendDays = $("#trend-days");
+const savedDays = readFilter("trend-days");
+if (["7", "14", "30"].includes(savedDays)) trendDays.value = savedDays;
+trendDays.addEventListener("change", () => {
+  saveFilter("trend-days", trendDays.value);
+  loadTrend();
+});
+$("#trend-key").addEventListener("change", event => {
+  const selection = event.currentTarget.value;
+  trendSelections.set(dim, selection);
+  saveFilter(`trend-selection.${dim}`, selection);
+  loadTrend();
+});
 $("#stop").addEventListener("click", async () => {
   if (!confirm("确定要停止采集并退出程序吗？\n停止后将不再记录流量，网页也会失效。")) return;
   try { await fetch("/api/shutdown"); } catch (e) {}
   $("#overlay").style.display = "flex";
 });
 
-(async () => { await loadDates(); await load(); })();
+(async () => { await loadDates(); await loadDashboard(); })();
 </script>
 </body>
 </html>
@@ -275,6 +567,10 @@ class Handler(BaseHTTPRequestHandler):
                 st.close()
             return
 
+        if u.path == "/api/trend":
+            self._serve_trend(parse_qs(u.query, keep_blank_values=True))
+            return
+
         if u.path == "/api/top":
             q = parse_qs(u.query)
             date = (q.get("date") or [datetime.date.today().strftime("%Y-%m-%d")])[0]
@@ -299,6 +595,72 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self._json({"error": "not found"}, 404)
+
+    def _serve_trend(self, query):
+        raw_date = query.get("date", [""])[0] or datetime.date.today().isoformat()
+        dim = query.get("dim", ["host"])[0]
+        resolution = query.get("resolution", ["day"])[0]
+        hourly = resolution in ("hour", "rolling-hour")
+        try:
+            if dim not in ("host", "process", "node", "policy"):
+                raise ValueError
+            if resolution == "rolling-hour":
+                last_hour = datetime.datetime.now().replace(minute=0, second=0, microsecond=0)
+                first_hour = last_hour - datetime.timedelta(hours=23)
+                start, end = first_hour.date(), last_hour.date()
+            else:
+                end = datetime.date.fromisoformat(raw_date)
+                if resolution == "hour":
+                    start = end
+                    first_hour = datetime.datetime.combine(end, datetime.time())
+                elif resolution == "day":
+                    days = int(query.get("days", ["7"])[0])
+                    if days not in (7, 14, 30):
+                        raise ValueError
+                    start = end - datetime.timedelta(days=days - 1)
+                else:
+                    raise ValueError
+        except (ValueError, OverflowError):
+            self._json({"error": "invalid trend filters"}, 400)
+            return
+
+        date_from, date_to = start.isoformat(), end.isoformat()
+        scope = query.get("proxied", ["all"])[0]
+        proxied = True if scope == "1" else (False if scope == "0" else None)
+        st = Storage(self.server.db_path)
+        try:
+            st.conn.execute("BEGIN")
+            keys = [row["key"] for row in st.query_top(date_from, date_to, dim=dim, top_n=30, proxied=proxied)]
+            key = query.get("key", [None])[0]
+            if key is None and query.get("selection", ["auto"])[0] != "all" and keys:
+                key = keys[0]
+            if hourly:
+                by_date = {date: st.query_hourly(date, dim, key)
+                           for date in dict.fromkeys((date_from, date_to))}
+            else:
+                totals = st.query_daily(date_from, date_to)
+                item = st.query_daily(date_from, date_to, dim, key) if key is not None else {}
+        finally:
+            st.close()
+        if key is not None and key not in keys:
+            keys.insert(0, key)
+        result = {"keys": keys, "key": key}
+        if hourly:
+            result["hours"] = []
+            for offset in range(24):
+                point = first_hour + datetime.timedelta(hours=offset)
+                date, hour = point.date().isoformat(), point.hour
+                records = by_date[date]
+                total, detail = records.get(hour, ((0, 0), (0, 0)))
+                result["hours"].append({"date": date, "hour": hour, "recorded": hour in records,
+                                        "total": total, "item": detail})
+        else:
+            result["days"] = []
+            for offset in range(days):
+                date = (start + datetime.timedelta(days=offset)).isoformat()
+                result["days"].append({"date": date, "recorded": date in totals,
+                                       "total": totals.get(date, (0, 0)), "item": item.get(date, (0, 0))})
+        self._json(result)
 
 
 class TraceServer(ThreadingHTTPServer):

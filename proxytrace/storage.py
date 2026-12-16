@@ -21,6 +21,24 @@ CREATE TABLE IF NOT EXISTS process_paths (
   path    TEXT NOT NULL COLLATE NOCASE,
   PRIMARY KEY (process, path)
 );
+CREATE TABLE IF NOT EXISTS traffic_hours (
+  date TEXT NOT NULL,
+  hour INTEGER NOT NULL,
+  PRIMARY KEY (date, hour)
+);
+CREATE TABLE IF NOT EXISTS traffic_hourly (
+  date TEXT NOT NULL,
+  hour INTEGER NOT NULL,
+  host TEXT NOT NULL,
+  process TEXT NOT NULL,
+  node TEXT NOT NULL,
+  policy TEXT NOT NULL,
+  proxied INTEGER NOT NULL,
+  upload INTEGER NOT NULL,
+  download INTEGER NOT NULL,
+  conns INTEGER NOT NULL,
+  PRIMARY KEY (date, hour, host, process, node, policy, proxied)
+);
 """
 
 _COLS = ["date", "host", "process", "node", "policy", "proxied", "upload", "download", "conns"]
@@ -36,8 +54,8 @@ class Storage:
         self.conn.executescript(SCHEMA)
         self.conn.commit()
 
-    def upsert_batch(self, rows, process_paths=()):
-        """批量保存流量记录及已识别的 (process, path)。"""
+    def upsert_batch(self, rows, process_paths=(), *, hourly_rows=(), observed_hours=()):
+        """在同一事务中保存日汇总、小时明细、采集时段及进程路径。"""
         with self.conn:
             self.conn.executemany(
                 """
@@ -55,6 +73,22 @@ class Storage:
             self.conn.executemany(
                 "INSERT OR IGNORE INTO process_paths (process, path) VALUES (?, ?)",
                 process_paths,
+            )
+            self.conn.executemany(
+                """
+                INSERT INTO traffic_hourly (date, hour, host, process, node, policy, proxied,
+                                            upload, download, conns)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(date, hour, host, process, node, policy, proxied) DO UPDATE SET
+                  upload   = upload   + excluded.upload,
+                  download = download + excluded.download,
+                  conns    = conns    + excluded.conns
+                """,
+                hourly_rows,
+            )
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO traffic_hours (date, hour) VALUES (?, ?)",
+                observed_hours,
             )
 
     def process_paths(self):
@@ -115,6 +149,45 @@ class Storage:
         out.sort(key=lambda x: x["total"], reverse=True)
         return out[:top_n] if top_n else out
 
+    def query_daily(self, date_from, date_to, dim=None, key=None):
+        """按日返回 (代理流量, 直连流量)。可指定一个统计对象。"""
+        where = "date >= ? AND date <= ?"
+        params = [date_from, date_to]
+        if dim is not None:
+            if dim not in _DIMS:
+                raise ValueError("invalid traffic dimension")
+            where += f" AND {dim} = ?"
+            params.append(key)
+        rows = self.conn.execute(
+            "SELECT date, "
+            "SUM(CASE WHEN proxied=1 THEN upload+download ELSE 0 END), "
+            "SUM(CASE WHEN proxied=0 THEN upload+download ELSE 0 END) "
+            "FROM traffic WHERE " + where + " GROUP BY date",
+            params,
+        )
+        return {date: (proxied, direct) for date, proxied, direct in rows}
+
+    def query_hourly(self, date, dim, key):
+        """返回已采集小时的总流量和指定对象流量，各自按代理与直连拆分。"""
+        if dim not in _DIMS:
+            raise ValueError("invalid traffic dimension")
+        rows = self.conn.execute(
+            f"""
+            SELECT h.hour,
+              SUM(CASE WHEN t.proxied=1 THEN t.upload+t.download ELSE 0 END),
+              SUM(CASE WHEN t.proxied=0 THEN t.upload+t.download ELSE 0 END),
+              SUM(CASE WHEN t.proxied=1 AND t.{dim}=? THEN t.upload+t.download ELSE 0 END),
+              SUM(CASE WHEN t.proxied=0 AND t.{dim}=? THEN t.upload+t.download ELSE 0 END)
+            FROM traffic_hours h LEFT JOIN traffic_hourly t
+              ON h.date=t.date AND h.hour=t.hour
+            WHERE h.date=?
+            GROUP BY h.hour
+            """,
+            (key, key, date),
+        )
+        return {hour: ((proxy, direct), (item_proxy, item_direct))
+                for hour, proxy, direct, item_proxy, item_direct in rows}
+
     def query_summary(self, date_from, date_to):
         r = self.conn.execute(
             """
@@ -141,8 +214,10 @@ class Storage:
             "SELECT DISTINCT date FROM traffic ORDER BY date DESC").fetchall()]
 
     def prune(self, before_date):
-        self.conn.execute("DELETE FROM traffic WHERE date < ?", (before_date,))
-        self.conn.commit()
+        with self.conn:
+            self.conn.execute("DELETE FROM traffic WHERE date < ?", (before_date,))
+            self.conn.execute("DELETE FROM traffic_hourly WHERE date < ?", (before_date,))
+            self.conn.execute("DELETE FROM traffic_hours WHERE date < ?", (before_date,))
 
     def close(self):
         self.conn.close()
