@@ -54,12 +54,12 @@ def _extract(conn):
     return host, process, node, policy, proxied
 
 
-def _flush(storage, agg):
+def _flush(storage, agg, process_paths):
     rows = [
         (date, host, process, node, policy, proxied, up, down, cn)
         for (date, host, process, node, policy, proxied), (up, down, cn) in agg.items()
     ]
-    storage.upsert_batch(rows)
+    storage.upsert_batch(rows, process_paths)
 
 
 def run(stop_event=None, single_instance=True):
@@ -99,6 +99,7 @@ def run(stop_event=None, single_instance=True):
 
     prev = {}   # 连接 id -> (上次 upload, 上次 download)
     agg = {}    # (date, host, process, node, policy, proxied) -> [up, down, conns]
+    process_paths = set()
 
     print(f"[collector] 启动 | 传输={client.transport} | 数据库={db_path}")
     connected = None
@@ -142,6 +143,9 @@ def run(stop_event=None, single_instance=True):
             if not is_new and d_up == 0 and d_down == 0:
                 continue
             host, process, node, policy, proxied = _extract(c)
+            path = (c.get("metadata") or {}).get("processPath")
+            if process != "(unknown)" and path:
+                process_paths.add((process, path))
             key = (date, host, process, node, policy, proxied)
             a = agg.get(key)
             if a is None:
@@ -155,8 +159,9 @@ def run(stop_event=None, single_instance=True):
 
         now = time.time()
         if agg and now - last_flush >= flush_interval:
-            _flush(storage, agg)
+            _flush(storage, agg, process_paths)
             agg = {}
+            process_paths.clear()
             last_flush = now
 
         sleep_for = poll_interval - (time.time() - loop_start)
@@ -164,6 +169,6 @@ def run(stop_event=None, single_instance=True):
             stop_event.wait(sleep_for)
 
     if agg:
-        _flush(storage, agg)
+        _flush(storage, agg, process_paths)
     storage.close()
     print("[collector] 已停止。")

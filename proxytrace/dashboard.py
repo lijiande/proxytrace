@@ -100,6 +100,16 @@ PAGE = r"""<!DOCTYPE html>
 const $ = (s) => document.querySelector(s);
 let dim = "host", proxied = "all";
 
+function readFilter(id) {
+  try { return localStorage.getItem(`proxytrace.filter.${id}`); }
+  catch { return null; }
+}
+
+function saveFilter(id, value) {
+  try { localStorage.setItem(`proxytrace.filter.${id}`, value); }
+  catch {}
+}
+
 function fmt(n) {
   n = Number(n || 0);
   const u = ["B","KB","MB","GB","TB","PB"]; let i = 0;
@@ -156,9 +166,12 @@ function render(j) {
       ? ""
       : (isProxy ? `<span class="tag proxy">代理</span>` : `<span class="tag direct">直连</span>`);
     const node = (dim === "node") ? "" : `<span class="node">${escapeHtml(r.node||"")}</span> `;
+    const tooltip = dim === "process" && r.paths?.length
+      ? [r.key, ...r.paths].join("\n")
+      : r.key || "";
     html += `<tr>
       <td class="rank">${i+1}</td>
-      <td class="key" title="${escapeHtml(r.key||"")}">${escapeHtml(r.key||"")}</td>
+      <td class="key" title="${escapeHtml(tooltip)}">${escapeHtml(r.key||"")}</td>
       <td class="barcell"><div class="bar" style="width:${w}%"></div></td>
       <td class="num">${fmt(r.download)}</td>
       <td class="num">${fmt(r.upload)}</td>
@@ -176,11 +189,17 @@ function escapeHtml(s) {
 }
 
 function bindSeg(id, setter) {
-  document.querySelectorAll(`#${id} button`).forEach(b => {
-    b.onclick = () => {
-      document.querySelectorAll(`#${id} button`).forEach(x => x.classList.remove("active"));
-      b.classList.add("active");
-      setter(b.dataset.v);
+  const buttons = document.querySelectorAll(`#${id} button`);
+  const saved = readFilter(id);
+  const select = button => {
+    buttons.forEach(b => b.classList.toggle("active", b === button));
+    setter(button.dataset.v);
+  };
+  buttons.forEach(button => {
+    if (button.dataset.v === saved) select(button);
+    button.onclick = () => {
+      select(button);
+      saveFilter(id, button.dataset.v);
       load();
     };
   });
@@ -188,8 +207,15 @@ function bindSeg(id, setter) {
 
 bindSeg("dim", v => dim = v);
 bindSeg("proxied", v => proxied = v);
-$("#date").addEventListener("change", load);
-$("#top").addEventListener("change", load);
+for (const id of ["date", "top"]) {
+  const input = $(`#${id}`);
+  const saved = readFilter(id);
+  if (saved !== null) input.value = saved;
+  input.addEventListener("change", () => {
+    saveFilter(id, input.value);
+    load();
+  });
+}
 $("#stop").addEventListener("click", async () => {
   if (!confirm("确定要停止采集并退出程序吗？\n停止后将不再记录流量，网页也会失效。")) return;
   try { await fetch("/api/shutdown"); } catch (e) {}
@@ -262,6 +288,10 @@ class Handler(BaseHTTPRequestHandler):
             st = Storage(db_path)
             try:
                 rows = st.query_top(date, date, dim=dim, top_n=top, proxied=proxied)
+                if dim == "process" and rows:
+                    paths = st.process_paths()
+                    for row in rows:
+                        row["paths"] = paths.get(row["key"].casefold(), [])
                 summary = st.query_summary(date, date)
             finally:
                 st.close()

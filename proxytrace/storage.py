@@ -16,6 +16,11 @@ CREATE TABLE IF NOT EXISTS traffic (
   PRIMARY KEY (date, host, process, node)
 );
 CREATE INDEX IF NOT EXISTS idx_traffic_date ON traffic(date);
+CREATE TABLE IF NOT EXISTS process_paths (
+  process TEXT NOT NULL COLLATE NOCASE,
+  path    TEXT NOT NULL COLLATE NOCASE,
+  PRIMARY KEY (process, path)
+);
 """
 
 _COLS = ["date", "host", "process", "node", "policy", "proxied", "upload", "download", "conns"]
@@ -31,25 +36,32 @@ class Storage:
         self.conn.executescript(SCHEMA)
         self.conn.commit()
 
-    def upsert_batch(self, rows):
-        """rows: 可迭代的 (date, host, process, node, policy, proxied, upload, download, conns)。"""
-        rows = list(rows)
-        if not rows:
-            return
-        self.conn.executemany(
-            """
-            INSERT INTO traffic (date, host, process, node, policy, proxied, upload, download, conns)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(date, host, process, node) DO UPDATE SET
-              upload   = upload   + excluded.upload,
-              download = download + excluded.download,
-              conns    = conns    + excluded.conns,
-              policy   = excluded.policy,
-              proxied  = excluded.proxied
-            """,
-            rows,
-        )
-        self.conn.commit()
+    def upsert_batch(self, rows, process_paths=()):
+        """批量保存流量记录及已识别的 (process, path)。"""
+        with self.conn:
+            self.conn.executemany(
+                """
+                INSERT INTO traffic (date, host, process, node, policy, proxied, upload, download, conns)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(date, host, process, node) DO UPDATE SET
+                  upload   = upload   + excluded.upload,
+                  download = download + excluded.download,
+                  conns    = conns    + excluded.conns,
+                  policy   = excluded.policy,
+                  proxied  = excluded.proxied
+                """,
+                rows,
+            )
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO process_paths (process, path) VALUES (?, ?)",
+                process_paths,
+            )
+
+    def process_paths(self):
+        paths = {}
+        for process, path in self.conn.execute("SELECT process, path FROM process_paths ORDER BY path"):
+            paths.setdefault(process.casefold(), []).append(path)
+        return paths
 
     def _fetch_rows(self, date_from, date_to, proxied=None):
         where = ["date >= ?", "date <= ?"]
