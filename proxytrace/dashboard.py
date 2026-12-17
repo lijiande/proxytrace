@@ -37,6 +37,11 @@ PAGE = r"""<!DOCTYPE html>
               background:var(--card); border:1px solid var(--line); border-radius:10px;
               padding:14px 16px; margin-bottom:16px; }
   .controls label { color:var(--mut); margin-right:6px; }
+  .date-filter { display:inline-flex; align-items:center; gap:6px; }
+  .date-filter label { margin-right:0; }
+  .today-btn { padding:6px 9px; border:1px solid var(--line); border-radius:6px;
+                background:#0d1117; color:var(--accent); font:inherit; cursor:pointer; }
+  .today-btn:hover { border-color:var(--accent); }
   select, input[type=date], input[type=number] {
     background:#0d1117; color:var(--fg); border:1px solid var(--line);
     border-radius:6px; padding:6px 8px; font-size:14px; }
@@ -112,7 +117,10 @@ PAGE = r"""<!DOCTYPE html>
 </header>
 <div class="wrap">
   <div class="controls">
-    <span><label>日期</label><input type="date" id="date"></span>
+    <span class="date-filter">
+      <label for="date">日期</label><input type="date" id="date">
+      <button type="button" class="today-btn" id="today">今日</button>
+    </span>
     <span><label>维度</label>
       <span class="seg" id="dim">
         <button data-v="host" class="active">域名</button>
@@ -200,12 +208,15 @@ function fmt(n) {
 }
 function pct(a, b) { return b > 0 ? (a/b*100).toFixed(1) + "%" : "0%"; }
 
+function localToday() {
+  return new Date().toLocaleDateString("sv");
+}
+
 async function loadDates() {
   try {
     const r = await fetch("/api/dates"); const j = await r.json();
     const d = $("#date");
-    const today = new Date().toLocaleDateString("sv");  // YYYY-MM-DD 本地
-    if (!d.value) d.value = (j.dates && j.dates.length) ? j.dates[0] : today;
+    if (!d.value) d.value = (j.dates && j.dates.length) ? j.dates[0] : localToday();
   } catch (e) {}
 }
 
@@ -478,6 +489,12 @@ for (const id of ["date", "top"]) {
     else load();
   });
 }
+$("#today").addEventListener("click", () => {
+  const date = $("#date");
+  date.value = localToday();
+  date.dispatchEvent(new Event("change"));
+});
+
 const resolutionButtons = document.querySelectorAll("#trend-resolution button");
 function selectLineResolution(resolution) {
   lineResolution = resolution === "hour" ? "hour" : "day";

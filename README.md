@@ -24,6 +24,10 @@
 
 ## 安装
 
+**便携版 ZIP**：解压到可写目录，双击 `ProxyTrace管理.bat`，选「启动采集」即可打开面板。管理菜单还可以停止采集、打开面板和设置开机自启。便携版已包含 Python，使用时请先启动 Clash Verge Rev。升级时先停止采集，再用新包覆盖同一目录，保留 `config.json` 和 `data/`。
+
+**源码版**：需要先安装 Python。
+
 ```bash
 git clone https://github.com/Ultraman-Leo-7/proxytrace.git
 ```
@@ -31,6 +35,17 @@ git clone https://github.com/Ultraman-Leo-7/proxytrace.git
 或直接点 GitHub 上的 **Code → Download ZIP** 下载解压。放在任意目录都行（脚本会自动定位自身所在路径，不依赖固定路径）。
 
 ---
+
+## 构建 Windows 便携 ZIP
+
+在 Windows 的 PowerShell 里从项目根目录运行：
+
+```powershell
+python -m pip install PyInstaller==6.22.3
+.\scripts\build-windows.ps1
+```
+
+发布包输出到项目根目录的 `dist/ProxyTrace-windows.zip`，只包含应用、启动入口和文档。已有的配置、数据库和日志留在本地。
 
 ## 一分钟上手（双击即用，不用终端）
 

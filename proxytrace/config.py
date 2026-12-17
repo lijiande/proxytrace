@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 
 LEGACY_PIPE_NAME = "verge-mihomo"
 
@@ -19,7 +20,9 @@ DEFAULTS = {
 
 
 def project_root():
-    """项目根目录（proxytrace/ 的上一级）。"""
+    """源码根目录，或便携版可执行文件所在目录。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
