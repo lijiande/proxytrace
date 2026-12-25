@@ -7,12 +7,14 @@
 import datetime
 import os
 import signal
+import sqlite3
 import threading
 import time
 
 from .config import load_config, resolve_db_path
 from .mihomo import MihomoClient
 from .storage import Storage
+from .retention import prune_expired
 
 # 这些「节点」名视为非代理出口（直连/拒绝等）
 DIRECT_NODES = {"DIRECT", "REJECT", "REJECT-DROP", "REJECT-NO-DROP", "DROP", "PASS", "COMPATIBLE"}
@@ -88,12 +90,8 @@ def run(stop_event=None, single_instance=True):
 
     poll_interval = float(cfg.get("poll_interval", 1.0))
     flush_interval = float(cfg.get("flush_interval", 5.0))
-    retention_days = int(cfg.get("retention_days", 0))
-
     storage = Storage(db_path)
-    if retention_days > 0:
-        cutoff = (datetime.date.today() - datetime.timedelta(days=retention_days)).strftime("%Y-%m-%d")
-        storage.prune(cutoff)
+    last_cleanup = None
 
     client = MihomoClient(cfg)
 
@@ -109,6 +107,13 @@ def run(stop_event=None, single_instance=True):
 
     while not stop_event.is_set():
         loop_start = time.time()
+        today = datetime.date.today()
+        if today != last_cleanup:
+            try:
+                prune_expired(storage)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                print(f"[collector] 清理历史记录失败：{exc}")
+            last_cleanup = today
         try:
             data = client.get_connections()
             if not connected:

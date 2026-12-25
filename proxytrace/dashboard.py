@@ -1,10 +1,11 @@
-"""本地网页面板：http.server 提供单页 HTML + JSON 接口，从 SQLite 只读查询。
+"""本地网页面板：http.server 提供单页 HTML + JSON 接口，提供区间统计和数据保留设置。
 
 可独立运行（python run.py dashboard），也可由 app 模式调用（带停止回调）。
 """
 
 import datetime
 import json
+import sqlite3
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,6 +13,7 @@ from urllib.parse import urlparse, parse_qs
 
 from .config import load_config, resolve_db_path
 from .storage import Storage
+from . import retention
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -32,16 +34,18 @@ PAGE = r"""<!DOCTYPE html>
   .stopbtn { background:#3a1f24; color:#fda4af; border:1px solid #5b2a32;
              border-radius:6px; padding:7px 14px; cursor:pointer; font-size:13px; }
   .stopbtn:hover { background:#4a262c; }
-  .wrap { padding:18px 24px; max-width:1100px; margin:0 auto; }
+  .wrap { padding:18px 24px; max-width:1240px; margin:0 auto; }
   .controls { display:flex; flex-wrap:wrap; gap:14px; align-items:center;
               background:var(--card); border:1px solid var(--line); border-radius:10px;
               padding:14px 16px; margin-bottom:16px; }
   .controls label { color:var(--mut); margin-right:6px; }
-  .date-filter { display:inline-flex; align-items:center; gap:6px; }
-  .date-filter label { margin-right:0; }
-  .today-btn { padding:6px 9px; border:1px solid var(--line); border-radius:6px;
-                background:#0d1117; color:var(--accent); font:inherit; cursor:pointer; }
-  .today-btn:hover { border-color:var(--accent); }
+  :root { color-scheme:dark; }
+  .period { display:flex; gap:12px; flex-wrap:wrap; align-items:center; width:100%; }
+  .period label { display:flex; align-items:center; gap:5px; margin:0; }
+  #apply { background:var(--accent); color:#07111d; padding:7px 18px; border:none;
+           border-radius:6px; cursor:pointer; font-weight:600; }
+  #range-status { width:100%; color:#ffbd72; }
+  #range-status:empty { display:none; }
   select, input[type=date], input[type=number] {
     background:#0d1117; color:var(--fg); border:1px solid var(--line);
     border-radius:6px; padding:6px 8px; font-size:14px; }
@@ -49,33 +53,40 @@ PAGE = r"""<!DOCTYPE html>
   .seg button { background:#0d1117; color:var(--mut); border:0; padding:6px 12px;
                 cursor:pointer; font-size:14px; }
   .seg button.active { background:var(--accent); color:#001; font-weight:600; }
-  .summary { display:flex; flex-wrap:wrap; gap:18px; margin-bottom:14px; color:var(--mut); }
-  .summary b { color:var(--fg); }
-  .trends { margin:16px 0 20px; padding:14px 0; border-block:1px solid var(--line); }
-  .trend-toolbar, .trend-heading { display:flex; align-items:center; justify-content:space-between;
+  .summary { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px; margin:12px 0; }
+  .summary div, .trends { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .summary div { font-size:13px; color:var(--mut); }
+  .summary b { display:block; font:600 clamp(16px,2vw,24px) "Segoe UI",sans-serif; color:var(--fg); margin-top:6px; }
+  .summary div:first-child { background:#162942; border-color:#305282; }
+  .summary div:nth-child(2) b { color:var(--accent); }
+  .summary div:nth-child(3) b { color:var(--direct); }
+  .trends { margin-bottom:20px; }
+  h2 { font-size:16px; }
+  #plot,#result { overflow-x:auto; }
+  #coverage { color:var(--mut); margin-top:10px; font-size:12px; }
+  #quick { flex-wrap:wrap; }
+  @media(max-width:800px) {
+    .summary { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .summary div:first-child { grid-column:span 2; }
+    .wrap { padding:12px; }
+    .seg button { padding-inline:8px; }
+  }
+  .trend-toolbar { display:flex; align-items:center; justify-content:space-between;
                                    flex-wrap:wrap; gap:8px 12px; }
-  .trend-toolbar h2 { font-size:16px; margin:0; }
-  .trend-filters { display:flex; align-items:center; flex-wrap:wrap; gap:8px 16px; min-width:0; }
-  .trend-filters label { display:flex; align-items:center; gap:8px; min-width:0; color:var(--mut); }
+  .trend-toolbar h2 { margin:0 auto 0 0; }
   #trend-key { width:min(17em, 52vw); min-width:0; text-overflow:ellipsis; }
   .trend-legend { display:flex; gap:12px; color:var(--mut); font-size:12px; }
   .trend-legend span::before { content:""; display:inline-block; width:8px; height:8px;
                                border-radius:2px; margin-right:5px; background:var(--series); }
   .trend-proxy { --series:var(--bar); }
   .trend-direct { --series:var(--direct); }
-  .trend-grid { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:20px; margin-top:14px; }
-  .trend-panel + .trend-panel { border-left:1px solid var(--line); padding-left:20px; }
-  .trend-heading { min-height:32px; }
-  .trend-heading h3 { margin:0; font-size:14px; }
-  .trend-resolution button { padding:4px 12px; font-size:12px; }
-  .trend-resolution button[aria-pressed="true"] { background:var(--accent); color:#001; font-weight:600; }
   .trend-readout { margin:6px 0 12px; min-height:1.4em; color:var(--mut); font-size:12px;
                     font-variant-numeric:tabular-nums; }
   .trend-plot { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:6px 8px; }
   .trend-axis { display:flex; flex-direction:column; justify-content:space-between;
                  text-align:right; color:var(--mut); font-size:11px; font-variant-numeric:tabular-nums; }
   .trend-bars { position:relative; display:grid; grid-template-columns:repeat(var(--days), minmax(0,1fr));
-                gap:2px; height:126px; border-block:1px solid var(--line); }
+                gap:0; height:212px; border-block:1px solid var(--line); }
   .trend-bars::before { content:""; position:absolute; top:50%; inset-inline:0;
                          border-top:1px solid var(--line); pointer-events:none; }
   .trend-line { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
@@ -87,10 +98,6 @@ PAGE = r"""<!DOCTYPE html>
   .trend-day[data-recorded="false"]::after { content:""; width:100%; border-bottom:1px dashed var(--mut); }
   .trend-ticks { grid-column:2; display:flex; justify-content:space-between;
                  color:var(--mut); font-size:11px; font-variant-numeric:tabular-nums; }
-  @media (max-width:700px) {
-    .trend-grid { grid-template-columns:1fr; gap:12px; }
-    .trend-panel + .trend-panel { border-left:0; border-top:1px solid var(--line); padding:12px 0 0; }
-  }
   table { width:100%; border-collapse:collapse; background:var(--card);
           border:1px solid var(--line); border-radius:10px; overflow:hidden; }
   th, td { padding:9px 12px; text-align:left; border-bottom:1px solid var(--line); }
@@ -108,6 +115,18 @@ PAGE = r"""<!DOCTYPE html>
   .rank { color:var(--mut); width:30px; }
   .overlay { position:fixed; inset:0; background:rgba(10,14,20,.92); display:none;
              align-items:center; justify-content:center; text-align:center; font-size:18px; }
+  .storage { margin-bottom:14px; color:var(--mut); font-size:13px; }
+  .storage summary { cursor:pointer; width:fit-content; padding:6px 0; }
+  .storage summary strong { color:var(--fg); margin-right:12px; }
+  .storage summary span { color:var(--accent); }
+  .storage form { margin-top:8px; padding:14px; background:var(--card);
+                  border:1px solid var(--line); border-radius:10px; }
+  .storage input { width:92px; margin:0 5px; }
+  .storage p { margin:8px 0; line-height:1.6; }
+  .storage button { padding:7px 14px; font-weight:600; border:0; border-radius:6px;
+                    background:var(--accent); color:#07111d; cursor:pointer; }
+  .storage button:disabled { opacity:.5; }
+  #storage-message { display:inline-block; margin-left:10px; color:var(--fg); }
 </style>
 </head>
 <body>
@@ -116,11 +135,28 @@ PAGE = r"""<!DOCTYPE html>
   <button class="stopbtn" id="stop">⏻ 停止采集并退出</button>
 </header>
 <div class="wrap">
+  <details class="storage">
+    <summary>数据占用 <strong id="size">读取中…</strong> <span id="keep">保留设置</span></summary>
+    <form id="storage-form">
+      <div id="size-detail"></div>
+      <p><label>保留最近 <input type="number" id="days" min="0" max="36500" required disabled>天</label>（含今天，0 为永久保留）</p>
+      <p id="cleanup-note"></p>
+      <p>清理后数据库会复用空闲空间，文件大小可能暂时不变。</p>
+      <button id="save-days" disabled>保存设置</button><span id="storage-message" role="status"></span>
+    </form>
+  </details>
   <div class="controls">
-    <span class="date-filter">
-      <label for="date">日期</label><input type="date" id="date">
-      <button type="button" class="today-btn" id="today">今日</button>
-    </span>
+    <div class="period">
+      <div class="seg" id="quick">
+        <button data-range="today" id="today">今日</button><button data-range="yesterday">昨日</button>
+        <button data-range="24">近 24 小时</button><button data-range="7">近 7 天</button>
+        <button data-range="30">近 30 天</button>
+      </div>
+      <label>从 <input type="date" id="date"><select id="from-hour" aria-label="开始小时"></select></label>
+      <label>至 <input type="date" id="end"><select id="to-hour" aria-label="结束小时"></select></label>
+      <button id="apply">查询</button>
+    </div>
+    <div id="range-status" role="status"></div>
     <span><label>维度</label>
       <span class="seg" id="dim">
         <button data-v="host" class="active">域名</button>
@@ -139,44 +175,26 @@ PAGE = r"""<!DOCTYPE html>
     <span><label>显示前</label><input type="number" id="top" value="30" min="5" max="500" style="width:70px"> 项</span>
   </div>
 
+  <div class="trend-toolbar">
+    <h2 id="period-title">区间汇总</h2>
+    <label><span id="scope-label">域名</span> <select id="trend-key" aria-label="统计对象"><option value="">全部</option></select></label>
+  </div>
   <div class="summary" id="summary"></div>
-  <section class="trends" aria-labelledby="trend-title">
+  <section class="trends">
     <div class="trend-toolbar">
-      <h2 id="trend-title">流量趋势</h2>
-      <div class="trend-filters">
-        <label for="trend-key"><span id="trend-key-label">域名</span>
-          <select id="trend-key" aria-label="趋势对象" disabled><option value="">全部</option></select>
-        </label>
-        <label for="trend-days">按天区间
-          <select id="trend-days">
-            <option value="7">近 7 天</option><option value="14">近 14 天</option><option value="30">近 30 天</option>
-          </select>
-        </label>
-      </div>
-      <div class="trend-legend" role="group" aria-label="图例">
+      <h2>流量趋势</h2>
+      <div class="trend-legend">
         <span class="trend-proxy" id="legend-proxy">代理</span>
         <span class="trend-direct" id="legend-direct">直连</span>
       </div>
+      <div class="seg" id="resolution"><button data-v="hour" class="active">按小时</button><button data-v="day">按天</button></div>
+      <div class="seg" id="view"><button data-v="line" class="active">折线</button><button data-v="bars">柱状</button></div>
     </div>
-    <div class="trend-grid">
-      <section class="trend-panel" aria-labelledby="trend-bar-title">
-        <div class="trend-heading"><h3 id="trend-bar-title">每日流量柱状图</h3></div>
-        <p class="trend-readout" id="trend-bar-note" aria-live="polite">正在读取…</p>
-        <div id="trend-bar-chart"></div>
-      </section>
-      <section class="trend-panel" aria-labelledby="trend-line-title">
-        <div class="trend-heading">
-          <h3 id="trend-line-title">流量折线图</h3>
-          <div class="seg trend-resolution" id="trend-resolution" role="group" aria-label="折线图时间粒度">
-            <button type="button" data-resolution="day" aria-pressed="true">天</button>
-            <button type="button" data-resolution="hour" aria-pressed="false">小时</button>
-          </div>
-        </div>
-        <p class="trend-readout" id="trend-line-note" aria-live="polite">正在读取…</p>
-        <div id="trend-line-chart"></div>
-      </section>
-    </div>
+    <p class="trend-readout" id="readout"></p>
+    <div id="plot"></div>
+    <div id="coverage"></div>
   </section>
+  <h2>流量明细</h2>
   <div id="result"></div>
 </div>
 <div class="overlay" id="overlay">已停止采集，程序已退出。<br>可以关闭此页面了。</div>
@@ -185,10 +203,8 @@ PAGE = r"""<!DOCTYPE html>
 const $ = (s) => document.querySelector(s);
 const dimNames = {host:"域名", process:"软件", node:"节点", policy:"策略组"};
 let dim = "host", proxied = "all";
-let tableRequest = 0, trendRequest = 0, lineRequest = 0;
-const trendSelections = new Map();
+let requestId = 0, resolution = "hour", view = "line", preset = "today";
 const trendObservers = new WeakMap();
-let trendDimension = null, trendData = null, lineResolution = "day";
 
 function readFilter(id) {
   try { return localStorage.getItem(`proxytrace.filter.${id}`); }
@@ -208,30 +224,34 @@ function fmt(n) {
 }
 function pct(a, b) { return b > 0 ? (a/b*100).toFixed(1) + "%" : "0%"; }
 
-function localToday() {
-  return new Date().toLocaleDateString("sv");
+const pad = n => String(n).padStart(2, "0");
+const localDate = d => d.toLocaleDateString("sv");
+for (let h = 0; h < 24; h++) {
+  $("#from-hour").add(new Option(pad(h)+":00", pad(h)));
+  $("#to-hour").add(new Option(pad(h)+":59", pad(h)));
 }
 
-async function loadDates() {
-  try {
-    const r = await fetch("/api/dates"); const j = await r.json();
-    const d = $("#date");
-    if (!d.value) d.value = (j.dates && j.dates.length) ? j.dates[0] : localToday();
-  } catch (e) {}
-}
-
-async function load() {
-  const request = ++tableRequest;
-  const date = $("#date").value;
-  const top = $("#top").value || 30;
-  try {
-    const r = await fetch(`/api/top?date=${date}&dim=${dim}&top=${top}&proxied=${proxied}`);
-    const data = await r.json();
-    if (request === tableRequest) render(data);
-  } catch (e) {
-    if (request !== tableRequest) return;
-    $("#result").innerHTML = `<div class="empty">读取数据失败，程序可能已停止。</div>`;
+function setPeriod(name) {
+  preset = name;
+  const now = new Date(), first = new Date(now), last = new Date(now);
+  if (name === "yesterday") {
+    first.setDate(first.getDate()-1);
+    last.setDate(last.getDate()-1);
+  } else if (name === "24") {
+    first.setHours(first.getHours()-23);
+  } else if (name === "7" || name === "30") {
+    first.setDate(first.getDate()-Number(name)+1);
   }
+  $("#date").value = localDate(first);
+  $("#end").value = localDate(last);
+  $("#from-hour").value = name === "24" ? pad(first.getHours()) : "00";
+  $("#to-hour").value = ["today","24"].includes(name) ? pad(last.getHours()) : "23";
+  highlightPeriod();
+}
+
+function highlightPeriod() {
+  for (const b of document.querySelectorAll("#quick button"))
+    b.classList.toggle("active", b.dataset.range === preset);
 }
 
 function clearTrend(chart) {
@@ -273,7 +293,7 @@ function observeLines(chart, values, scale, channels) {
       ctx.stroke();
       for (const [x, y] of dots) {
         ctx.beginPath();
-        ctx.arc(x, y, 2.5, 0, 2 * Math.PI);
+        ctx.arc(x, y, values.length > 100 ? 1 : 2.5, 0, 2 * Math.PI);
         ctx.fill();
       }
     }
@@ -286,7 +306,7 @@ function observeLines(chart, values, scale, channels) {
 
 function renderTrend(chart, note, rows, series, mode) {
   const line = mode !== "day-bars";
-  const hourly = mode === "hour-line";
+  const hourly = resolution === "hour";
   const values = rows.map(row => ({
     date: row.date, recorded: row.recorded,
     time: hourly ? `${String(row.hour).padStart(2, "0")}:00` : row.date.slice(5),
@@ -313,14 +333,15 @@ function renderTrend(chart, note, rows, series, mode) {
     return `<button type="button" class="trend-day" data-day="${i}" data-recorded="${point.recorded}"
                     aria-label="${label}" title="${label}">${bars}</button>`;
   });
-  const ticks = hourly ? [0, 6, 12, 18, 23] : [0, Math.floor((values.length - 1) / 2), values.length - 1];
+  const count = Math.min(values.length, chart.clientWidth < 600 ? 3 : 7);
+  const ticks = Array.from({length:count}, (_,i) => Math.round(i*(values.length-1)/Math.max(1,count-1)));
   const tickLabels = ticks.map(i => {
     const point = values[i];
     const edge = i === 0 || i === values.length - 1;
-    return hourly && edge ? `${point.date.slice(5)} ${point.time}` : point.time;
+    return hourly && (edge || values[0].date !== values.at(-1).date) ? `${point.date.slice(5)} ${point.time}` : point.time;
   });
   clearTrend(chart);
-  chart.innerHTML = `<div class="trend-plot">
+  chart.innerHTML = `<div class="trend-plot" style="min-width:${values.length * 5}px">
     <div class="trend-axis" aria-hidden="true"><span>${fmt(peak)}</span><span>${peak ? fmt(peak / 2) : ""}</span><span>0</span></div>
     <div class="trend-bars" style="--days:${values.length}">${columns.join("")}${line ? '<canvas class="trend-line" aria-hidden="true"></canvas>' : ""}</div>
     <div class="trend-ticks" aria-hidden="true">${tickLabels.map(label => `<span>${escapeHtml(label)}</span>`).join("")}</div>
@@ -336,103 +357,75 @@ function renderTrend(chart, note, rows, series, mode) {
   }
 }
 
-function trendSelection(scope) {
-  const selection = trendSelections.get(scope) ?? readFilter(`trend-selection.${scope}`);
-  if (selection !== null) return selection;
-  const previous = readFilter(`trend-key.${scope}`);
-  return previous === null ? "" : `key:${previous}`;
-}
-
-async function loadTrendLine() {
-  const request = ++lineRequest;
-  if (!trendData) return;
-  const {params, days, series} = trendData;
-  const chart = $("#trend-line-chart"), note = $("#trend-line-note");
-  const hourly = lineResolution === "hour";
-  $("#trend-line-title").textContent = hourly ? "近 24 小时折线图" : "流量折线图";
-  if (!hourly) {
-    renderTrend(chart, note, days, series, "day-line");
+async function loadDashboard() {
+  const id = ++requestId;
+  const start = $("#date").value + "T" + $("#from-hour").value;
+  const end = $("#end").value + "T" + $("#to-hour").value;
+  const top = $("#top").value;
+  const status = $("#range-status");
+  clearTrend($("#plot"));
+  for (const selector of ["#summary","#result","#readout","#coverage","#period-title"])
+    $(selector).replaceChildren();
+  if (!$("#date").value || !$("#end").value || start > end ||
+      Date.parse($("#end").value)-Date.parse($("#date").value) >= 90*86400000) {
+    status.textContent = "请按先后顺序选择起止时间，最多查询 90 个自然日。";
     return;
   }
-  clearTrend(chart);
-  note.textContent = "正在读取近 24 小时…";
-  const query = new URLSearchParams(params);
-  query.delete("date");
-  query.set("resolution", "rolling-hour");
-  try {
-    const response = await fetch(`/api/trend?${query}`);
-    if (!response.ok) throw new Error("hourly trend request failed");
-    const data = await response.json();
-    if (request === lineRequest) renderTrend(chart, note, data.hours, series, "hour-line");
-  } catch (e) {
-    if (request === lineRequest) note.textContent = "读取小时趋势失败";
+  if (!top || !$("#top").checkValidity()) {
+    status.textContent = "显示数量请填写 5 到 500 之间的整数。";
+    return;
   }
-}
-
-async function loadTrend() {
-  const request = ++trendRequest;
-  ++lineRequest;
-  trendData = null;
-  const keyInput = $("#trend-key");
-  const scope = dim;
-  const params = new URLSearchParams({date: $("#date").value, days: $("#trend-days").value,
-                                    dim: scope, proxied});
-  const selection = trendSelection(scope);
-  if (selection.startsWith("key:")) params.set("key", selection.slice(4));
-  else params.set("selection", "all");
-  if (trendDimension !== scope) keyInput.disabled = true;
+  const params = new URLSearchParams({start,end,dim,proxied,top,resolution});
+  const selected = readFilter(`trend-selection.${dim}`) || "";
+  if (selected.startsWith("key:")) params.set("key", selected.slice(4));
+  status.textContent = "正在查询…";
   try {
-    const response = await fetch(`/api/trend?${params}`);
-    if (!response.ok) throw new Error("trend request failed");
+    const response = await fetch(`/api/range?${params}`);
+    if (!response.ok) throw new Error();
     const data = await response.json();
-    if (request !== trendRequest) return;
-    trendDimension = scope;
-    const series = data.key === null ? "total" : "item";
-    $("#trend-key-label").textContent = dimNames[scope];
+    if (id !== requestId) return;
+    saveFilter("period", JSON.stringify({start,end,preset}));
+    saveFilter("top",top);
+    $("#scope-label").textContent = dimNames[dim];
+    const picker = $("#trend-key");
+    picker.replaceChildren(new Option("全部",""), ...data.keys.map(k => new Option(k || "（空）","key:"+k)));
+    picker.value = selected;
+    $("#period-title").textContent = `${start.replace("T"," ")}:00 — ${end.replace("T"," ")}:59`;
     $("#legend-proxy").hidden = proxied === "0";
     $("#legend-direct").hidden = proxied === "1";
-    keyInput.replaceChildren(new Option("全部", ""), ...data.keys.map(key => new Option(key || "（空）", `key:${key}`)));
-    keyInput.value = data.key === null ? "" : `key:${data.key}`;
-    keyInput.disabled = false;
-    renderTrend($("#trend-bar-chart"), $("#trend-bar-note"), data.days, series, "day-bars");
-    trendData = {params, days: data.days, series};
-    await loadTrendLine();
-  } catch (e) {
-    if (request !== trendRequest) return;
-    for (const type of ["bar", "line"]) {
-      clearTrend($(`#trend-${type}-chart`));
-      $(`#trend-${type}-note`).textContent = "读取趋势失败";
-    }
+    render(data);
+    renderTrend($("#plot"), $("#readout"), data.points, "total", view === "bars" ? "day-bars" : resolution+"-line");
+    const missing = data.points.filter(p => !p.recorded).length;
+    $("#coverage").textContent = `共 ${data.points.length} 个${resolution==="hour"?"小时":"自然日"} · 按本机时间统计，包含起止小时` +
+      (missing ? ` · ${missing} 个时段暂无采集记录，折线留空` : "");
+    if (data.unplotted > 0)
+      $("#coverage").textContent += ` · 另有 ${fmt(data.unplotted)} 仅有日汇总，已计入区间总量，无法分配到小时`;
+    status.textContent = "";
+  } catch {
+    if (id === requestId) status.textContent = "区间查询失败，请检查采集服务后重新查询。";
   }
-}
-
-function loadDashboard() {
-  return Promise.all([load(), loadTrend()]);
 }
 
 function render(j) {
-  const s = j.summary || {};
-  const grand = (s.proxied_total||0) + (s.direct_total||0);
-  $("#summary").innerHTML =
-    `当日总流量 <b>${fmt(grand)}</b>` +
-    ` ·  代理 <b>${fmt(s.proxied_total)}</b> (${pct(s.proxied_total, grand)})` +
-    ` ·  直连 <b>${fmt(s.direct_total)}</b>` +
-    ` ·  下行 <b>${fmt(s.download)}</b> 上行 <b>${fmt(s.upload)}</b>` +
-    ` ·  涉及域名 <b>${s.hosts||0}</b> 个`;
+  const s = j.summary;
+  const total = s.upload+s.download;
+  const metrics = [["区间总流量",total],["代理 · "+pct(s.proxied_bytes,total),s.proxied_bytes],
+                   ["直连 · "+pct(s.direct_bytes,total),s.direct_bytes],["↓ 下载",s.download],["↑ 上传",s.upload]];
+  $("#summary").innerHTML = metrics.map(([name,n]) => `<div>${name}<b>${fmt(n)}</b></div>`).join("");
 
   const rows = j.rows || [];
   if (!rows.length) {
-    $("#result").innerHTML = `<div class="empty">该日暂无数据。<br>请确认采集程序正在运行，并稍候产生流量后刷新。</div>`;
+    $("#result").innerHTML = `<div class="empty">所选区间和筛选条件下暂无数据。<br>请确认采集程序正在运行，并稍候产生流量后刷新。</div>`;
     return;
   }
-  const max = rows[0].total || 1;
+  const max = total || 1;
   const dimName = dimNames[dim];
   let html = `<table><thead><tr>
       <th class="rank">#</th><th>${dimName}</th><th class="barcell">流量占比</th>
       <th class="num">下行</th><th class="num">上行</th><th class="num">合计</th>
       <th>出口/类型</th></tr></thead><tbody>`;
   rows.forEach((r, i) => {
-    const w = Math.max(2, Math.round((r.total / max) * 100));
+    const w = r.total / max * 100;
     const isProxy = (r.proxied_bytes||0) >= (r.direct_bytes||0) && (r.proxied_bytes||0) > 0;
     const tag = (dim === "node")
       ? ""
@@ -444,7 +437,7 @@ function render(j) {
     html += `<tr>
       <td class="rank">${i+1}</td>
       <td class="key" title="${escapeHtml(tooltip)}">${escapeHtml(r.key||"")}</td>
-      <td class="barcell"><div class="bar" style="width:${w}%"></div></td>
+      <td class="barcell"><div class="bar" title="${pct(r.total,total)}" style="width:${w}%"></div></td>
       <td class="num">${fmt(r.download)}</td>
       <td class="num">${fmt(r.upload)}</td>
       <td class="num"><b>${fmt(r.total)}</b></td>
@@ -479,59 +472,115 @@ function bindSeg(id, setter) {
 
 bindSeg("dim", v => dim = v);
 bindSeg("proxied", v => proxied = v);
-for (const id of ["date", "top"]) {
-  const input = $(`#${id}`);
-  const saved = readFilter(id);
-  if (saved !== null) input.value = saved;
-  input.addEventListener("change", () => {
-    saveFilter(id, input.value);
-    if (id === "date") loadDashboard();
-    else load();
-  });
+bindSeg("resolution", v => resolution = v);
+bindSeg("view", v => view = v);
+$("#top").value = readFilter("top") || "30";
+$("#top").onchange = loadDashboard;
+for (const input of document.querySelectorAll(".period input,.period select")) {
+  input.onchange = () => {
+    preset = "custom";
+    highlightPeriod();
+    loadDashboard();
+  };
 }
-$("#today").addEventListener("click", () => {
-  const date = $("#date");
-  date.value = localToday();
-  date.dispatchEvent(new Event("change"));
-});
+for (const b of document.querySelectorAll("#quick button")) {
+  b.onclick = () => {
+    setPeriod(b.dataset.range);
+    const unit = ["7","30"].includes(preset) ? "day" : "hour";
+    $(`#resolution button[data-v="${unit}"]`).click();
+  };
+}
+$("#apply").onclick = () => {
+  if (preset !== "custom") setPeriod(preset);
+  loadDashboard();
+};
+$("#trend-key").onchange = event => {
+  saveFilter(`trend-selection.${dim}`, event.target.value);
+  loadDashboard();
+};
+const daysInput = $("#days"), saveDays = $("#save-days"), message = $("#storage-message");
+function retentionDate(days) {
+  if (!days) return null;
+  const date = new Date();
+  date.setDate(date.getDate() - days + 1);
+  return localDate(date);
+}
 
-const resolutionButtons = document.querySelectorAll("#trend-resolution button");
-function selectLineResolution(resolution) {
-  lineResolution = resolution === "hour" ? "hour" : "day";
-  for (const button of resolutionButtons) {
-    button.setAttribute("aria-pressed", String(button.dataset.resolution === lineResolution));
+function showCutoff() {
+  const valid = daysInput.validity.valid;
+  const before = valid && retentionDate(daysInput.valueAsNumber);
+  $("#cleanup-note").textContent = !valid ? "请输入 0 到 36500 之间的整数。" : before
+    ? `保存后立即清理 ${before} 之前的流量记录，以后在启动采集和每天跨日时自动清理。`
+    : "永久保留，停止自动清理历史流量。";
+  saveDays.disabled = !valid;
+}
+
+async function refreshStorage(reset = false) {
+  try {
+    const response = await fetch("/api/storage", {cache:"no-store"});
+    if (!response.ok) throw new Error();
+    const {sizes, days} = await response.json();
+    $("#size").textContent = fmt(sizes.db + sizes.wal + sizes.shm);
+    $("#size-detail").textContent = `主库 ${fmt(sizes.db)} · 写入日志 ${fmt(sizes.wal)} · 共享内存文件 ${fmt(sizes.shm)}`;
+    $("#keep").textContent = (days ? `保留 ${days} 天` : "永久保留") + " · 设置";
+    if (reset || daysInput.disabled) {
+      daysInput.disabled = false;
+      daysInput.value = days;
+      showCutoff();
+    }
+  } catch {
+    $("#size").textContent = "读取失败";
   }
 }
-const previousResolution = readFilter("trend-mode") === "hour-line" ? "hour" : "day";
-selectLineResolution(readFilter("trend-line-resolution") ?? previousResolution);
-for (const button of resolutionButtons) {
-  button.addEventListener("click", () => {
-    if (button.dataset.resolution === lineResolution) return;
-    selectLineResolution(button.dataset.resolution);
-    saveFilter("trend-line-resolution", lineResolution);
-    loadTrendLine();
-  });
-}
-const trendDays = $("#trend-days");
-const savedDays = readFilter("trend-days");
-if (["7", "14", "30"].includes(savedDays)) trendDays.value = savedDays;
-trendDays.addEventListener("change", () => {
-  saveFilter("trend-days", trendDays.value);
-  loadTrend();
-});
-$("#trend-key").addEventListener("change", event => {
-  const selection = event.currentTarget.value;
-  trendSelections.set(dim, selection);
-  saveFilter(`trend-selection.${dim}`, selection);
-  loadTrend();
-});
+
+daysInput.oninput = () => {
+  message.textContent = "";
+  showCutoff();
+};
+$("#storage-form").onsubmit = async event => {
+  event.preventDefault();
+  const days = daysInput.valueAsNumber, cutoff = retentionDate(days);
+  if (cutoff && !confirm(`保留最近 ${days} 天（含今天）。将永久删除 ${cutoff} 之前的流量记录，无法撤销。确认保存并清理？`)) return;
+  saveDays.disabled = daysInput.disabled = true;
+  message.textContent = "正在保存…";
+  try {
+    const response = await fetch("/api/retention", {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({days,cutoff})
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error);
+    message.textContent = cutoff ? "已保存并清理过期记录" : "已保存";
+    loadDashboard();
+  } catch (error) {
+    message.textContent = error.message;
+  } finally {
+    daysInput.disabled = false;
+    showCutoff();
+    await refreshStorage(true);
+  }
+};
+refreshStorage(true);
+setInterval(() => { if (!document.hidden) refreshStorage(); }, 30000);
+
 $("#stop").addEventListener("click", async () => {
   if (!confirm("确定要停止采集并退出程序吗？\n停止后将不再记录流量，网页也会失效。")) return;
   try { await fetch("/api/shutdown"); } catch (e) {}
   $("#overlay").style.display = "flex";
 });
 
-(async () => { await loadDates(); await loadDashboard(); })();
+let savedPeriod;
+try { savedPeriod = JSON.parse(readFilter("period")); } catch {}
+if (savedPeriod?.preset === "custom") {
+  preset = "custom";
+  [$("#date").value, $("#from-hour").value] = savedPeriod.start.split("T");
+  [$("#end").value, $("#to-hour").value] = savedPeriod.end.split("T");
+} else if (!savedPeriod && readFilter("date") && readFilter("date") !== localDate(new Date())) {
+  setPeriod("today");
+  $("#date").value = $("#end").value = readFilter("date");
+  preset = "custom";
+  highlightPeriod();
+} else setPeriod(savedPeriod?.preset || "today");
+loadDashboard();
 </script>
 </body>
 </html>
@@ -557,6 +606,32 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self):
+        if self.path != "/api/retention":
+            self._json({"error": "not found"}, 404)
+            return
+        origin = f"http://127.0.0.1:{self.server.server_port}"
+        if (self.headers.get("Origin") not in (origin, origin.replace("127.0.0.1", "localhost"))
+                or self.headers.get_content_type() != "application/json"):
+            self._json({"error": "仅允许本机面板操作"}, 403)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 512:
+                raise ValueError
+            data = json.loads(self.rfile.read(length))
+            retention.update(self.server.db_path, data["days"], data["cutoff"])
+        except (ValueError, TypeError, KeyError):
+            self._json({"error": "请检查保留天数及配置文件，刷新后重试。"}, 400)
+            return
+        except sqlite3.Error:
+            self._json({"error": "设置已保存，清理失败，请稍后重新保存。"}, 503)
+            return
+        except OSError:
+            self._json({"error": "请检查配置和数据目录的读写权限。"}, 500)
+            return
+        self._json({"ok": True})
+
     def do_GET(self):
         u = urlparse(self.path)
         db_path = self.server.db_path
@@ -576,12 +651,45 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
 
+        if u.path == "/api/storage":
+            try:
+                self._json(retention.usage(db_path))
+            except (ValueError, OSError):
+                self._json({"error": "读取存储设置失败"}, 500)
+            return
+
         if u.path == "/api/dates":
             st = Storage(db_path)
             try:
                 self._json({"dates": st.available_dates()})
             finally:
                 st.close()
+            return
+
+        if u.path == "/api/range":
+            q = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
+            try:
+                start, end = (datetime.datetime.strptime(q[k], "%Y-%m-%dT%H") for k in ("start", "end"))
+                resolution = q.get("resolution", "hour")
+                dim = q.get("dim", "host")
+                scope = {"all": None, "1": True, "0": False}[q.get("proxied", "all")]
+                limit = int(q.get("top", "30"))
+                if resolution not in ("hour", "day") or not 1 <= limit <= 500:
+                    raise ValueError
+                st = Storage(db_path)
+                try:
+                    st.conn.execute("BEGIN")
+                    result = st.query_range(start, end, resolution == "hour", dim, q.get("key"), scope, limit)
+                    if dim == "process":
+                        paths = st.process_paths()
+                        for row in result["rows"]:
+                            row["paths"] = paths.get(row["key"].casefold(), [])
+                finally:
+                    st.close()
+            except (KeyError, ValueError):
+                self._json({"error": "invalid range"}, 400)
+                return
+            self._json(result)
             return
 
         if u.path == "/api/trend":

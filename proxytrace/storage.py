@@ -1,5 +1,6 @@
 """SQLite 存储：建表（WAL）、批量 UPSERT、按维度查询、保留期清理。"""
 
+import datetime
 import sqlite3
 
 SCHEMA = """
@@ -112,10 +113,14 @@ class Storage:
         """按某维度聚合并返回 top N（在内存聚合，便于附带代表性出口节点）。"""
         if dim not in _DIMS:
             dim = "host"
+        return self._rank(self._fetch_rows(date_from, date_to, proxied), dim, top_n)
+
+    @staticmethod
+    def _rank(rows, dim, top_n):
         key_idx = _COLS.index(dim)
         agg = {}          # key -> dict
         node_bytes = {}   # key -> {node: total}
-        for r in self._fetch_rows(date_from, date_to, proxied):
+        for r in rows:
             key = r[key_idx]
             up, down, cn, is_proxied, node = r[6], r[7], r[8], r[5], r[3]
             a = agg.get(key)
@@ -148,6 +153,62 @@ class Storage:
             })
         out.sort(key=lambda x: x["total"], reverse=True)
         return out[:top_n] if top_n else out
+
+    def query_range(self, start, end, hourly, dim, key, proxied, limit):
+        """按本地整点统计，包含首尾两个小时。完整日期可复用历史日汇总。"""
+        if dim not in _DIMS or start > end or (end.date() - start.date()).days >= 90:
+            raise ValueError("invalid range")
+        first, last = start.date().isoformat(), end.date().isoformat()
+        args = dict(first=first, last=last, lo=start.hour, hi=end.hour)
+        bounds = ("date BETWEEN :first AND :last AND (date > :first OR hour >= :lo) "
+                  "AND (date < :last OR hour <= :hi)")
+        observed = set(self.conn.execute("SELECT date,hour FROM traffic_hours WHERE " + bounds, args))
+        cols = ", ".join(_COLS)
+        source = f"SELECT {cols}, hour FROM traffic_hourly WHERE {bounds}"
+        hourly_source = source
+        # Always use daily history for whole dates, even when the plot shows hours.
+        full = "(date > :first OR :lo=0) AND (date < :last OR :hi=23)"
+        source += (f" AND NOT ({full}) UNION ALL SELECT {cols}, 0 FROM traffic "
+                   f"WHERE date BETWEEN :first AND :last AND {full}")
+        if proxied is not None:
+            args["proxy"] = int(proxied)
+            source = f"SELECT * FROM ({source}) WHERE proxied=:proxy"
+            hourly_source += " AND proxied=:proxy"
+        cte = f"WITH scoped AS ({source}) "
+        ranking = self._rank(self.conn.execute(
+            cte + f"SELECT {cols} FROM scoped", args), dim, 0)
+        keys = [r["key"] for r in ranking[:max(30, limit)]]
+        if key is not None:
+            if key not in keys:
+                keys.insert(0, key)
+            ranking = [r for r in ranking if r["key"] == key]
+            args["key"] = key
+        group = "date, hour" if hourly else "date"
+        chart_cte = f"WITH scoped AS ({hourly_source}) " if hourly else cte
+        sql = (chart_cte + "SELECT date, " + ("hour" if hourly else "0") +
+               ", SUM(CASE WHEN proxied=1 THEN upload+download ELSE 0 END), "
+               "SUM(CASE WHEN proxied=0 THEN upload+download ELSE 0 END) FROM scoped " +
+               (f"WHERE {dim}=:key " if key is not None else "") + "GROUP BY " + group)
+        series = {(d, h): (p, direct) for d, h, p, direct in self.conn.execute(sql, args)}
+        days = {d for d, _ in observed}
+        if not hourly:
+            days.update(d for d, in self.conn.execute(
+                "SELECT DISTINCT date FROM traffic WHERE date BETWEEN :first AND :last AND " + full, args))
+        points = []
+        step = datetime.timedelta(hours=1) if hourly else datetime.timedelta(days=1)
+        current = start if hourly else start.replace(hour=0)
+        while current <= end:
+            d, h = current.date().isoformat(), current.hour
+            recorded = (d, h) in observed if hourly else d in days
+            points.append(dict(date=d, hour=h, recorded=recorded, total=series.get((d, h), (0, 0))))
+            if end - current < step:
+                break
+            current += step
+        summary = {name: sum(row[name] for row in ranking)
+                   for name in ("upload", "download", "proxied_bytes", "direct_bytes")}
+        plotted = sum(sum(p["total"]) for p in points)
+        return dict(points=points, summary=summary, unplotted=summary["upload"] + summary["download"] - plotted,
+                    rows=ranking[:limit], keys=keys)
 
     def query_daily(self, date_from, date_to, dim=None, key=None):
         """按日返回 (代理流量, 直连流量)。可指定一个统计对象。"""
@@ -218,6 +279,10 @@ class Storage:
             self.conn.execute("DELETE FROM traffic WHERE date < ?", (before_date,))
             self.conn.execute("DELETE FROM traffic_hourly WHERE date < ?", (before_date,))
             self.conn.execute("DELETE FROM traffic_hours WHERE date < ?", (before_date,))
+            self.conn.execute(
+                "DELETE FROM process_paths WHERE process NOT IN "
+                "(SELECT DISTINCT process COLLATE NOCASE FROM traffic)"
+            )
 
     def close(self):
         self.conn.close()
