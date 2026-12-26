@@ -70,5 +70,6 @@ def run():
         dashboard.run_server(server, open_browser=True)
     finally:
         stop_event.set()
+        t.join()  # 等采集线程完成最后一批写入后再释放 PID。
         _remove_pid()
         print("[app] 已退出。")

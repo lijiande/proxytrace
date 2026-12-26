@@ -107,15 +107,20 @@ def _manage():
 3. 启动采集
 4. 停止采集
 5. 打开网页面板
+6. 检查更新并升级（Windows 便携版）
 0. 退出""")
     choice = input("请选择操作：").strip()
     if choice == "0":
         return 0
-    if choice not in ("1", "2", "3", "4", "5"):
-        print("请输入 0 至 5。")
+    if choice not in ("1", "2", "3", "4", "5", "6"):
+        print("请输入 0 至 6。")
         return 1
 
     try:
+        if choice == "6":
+            from proxytrace.upgrade import check_update
+            return check_update()
+
         launcher = os.path.join(root, "启动.vbs")
         system32 = os.path.join(os.environ["SystemRoot"], "System32")
         if choice in ("1", "2"):
@@ -164,6 +169,9 @@ def main():
     rest = args[1:]
     _setup_output(background=cmd == "app" and "--background" in rest)
 
+    if cmd == "apply-update":
+        from proxytrace.upgrade import worker
+        raise SystemExit(worker(rest))
     if cmd == "manage":
         raise SystemExit(_manage())
     elif cmd == "app":

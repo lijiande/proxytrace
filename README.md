@@ -36,6 +36,25 @@ git clone https://github.com/Ultraman-Leo-7/proxytrace.git
 
 ---
 
+## Windows 便携版升级
+
+从 v0.3.1 开始，在网页顶部点击「检查更新」，发现新正式版后点击「升级到目标版本」并确认。
+升级进度会在独立窗口显示，面板在服务重启后自动刷新。网页一键升级需要运行 Windows 便携版的采集服务。
+源码版可以检查版本，通过 Git 更新。
+
+从 v0.3.0 开始，双击 `ProxyTrace管理.bat` 选 **6**，查看版本号后按 Y。
+旧版请先手动升级一次。源码版继续使用 Git 更新。
+
+升级器从 [GitHub Releases](https://github.com/lijiande/proxytrace/releases/latest) 查找更新的正式版，
+校验 Windows x64 ZIP 的 SHA-256，随后暂停采集。它将旧程序、已有的 `config.json` 和
+SQLite 快照 `traffic.db` 保存到安装目录下的 `backups/年月日-时分秒/`。
+自定义 `db_path` 也会备份到这个目录。安装时只替换程序文件，原来运行的采集服务会重新启动。
+原文件替换失败时会尝试回滚。请查看升级窗口的最终提示。
+
+备份包含私人数据，请妥善保管。升级后原保留天数继续生效，备份需自行管理。
+手动恢复时，先停止采集，将 `program/` 中的旧程序复制到新目录，恢复配置并把备份的
+`traffic.db` 放在配置指定的位置，使用空的数据目录避免混入其他版本的日志文件。
+
 ## 构建 Windows 便携 ZIP
 
 在 Windows 的 PowerShell 里从项目根目录运行：
@@ -45,7 +64,7 @@ python -m pip install PyInstaller==6.22.3
 .\scripts\build-windows.ps1
 ```
 
-发布包输出到项目根目录的 `dist/ProxyTrace-windows.zip`，只包含应用、启动入口和文档。已有的配置、数据库和日志留在本地。
+发布包输出到项目根目录的 `dist/ProxyTrace-v<版本号>-windows-x64.zip`，只包含应用、启动入口和文档。已有的配置、数据库和日志留在本地。
 
 ## 一分钟上手（双击即用，不用终端）
 

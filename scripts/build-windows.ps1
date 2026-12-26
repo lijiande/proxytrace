@@ -7,7 +7,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 if (-not $OutputPath) {
-    $OutputPath = Join-Path $projectRoot 'dist\ProxyTrace-windows.zip'
+    $version = & $Python -c 'from pathlib import Path; import runpy, sys; print(runpy.run_path(sys.argv[1])["__version__"])' (Join-Path $projectRoot 'proxytrace\__init__.py')
+    if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version' }
+    $OutputPath = Join-Path $projectRoot "dist\ProxyTrace-v$version-windows-x64.zip"
 }
 $outputFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
 if (Test-Path -LiteralPath $outputFile) {

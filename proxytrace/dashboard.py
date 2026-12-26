@@ -6,6 +6,8 @@
 import datetime
 import json
 import sqlite3
+import sys
+import secrets
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,7 +15,7 @@ from urllib.parse import urlparse, parse_qs
 
 from .config import load_config, resolve_db_path
 from .storage import Storage
-from . import retention
+from . import retention, upgrade, __version__
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -127,14 +129,30 @@ PAGE = r"""<!DOCTYPE html>
                     background:var(--accent); color:#07111d; cursor:pointer; }
   .storage button:disabled { opacity:.5; }
   #storage-message { display:inline-block; margin-left:10px; color:var(--fg); }
+  header, .versions { flex-wrap:wrap; gap:10px; }
+  .versions { display:flex; align-items:center; font-size:13px; color:var(--mut); }
+  .versions button { font:inherit; color:var(--accent); background:var(--card);
+                     border:1px solid var(--line); padding:7px 12px; border-radius:6px; cursor:pointer; }
+  .versions button:hover { border-color:var(--accent); }
+  .versions button:disabled { opacity:.55; cursor:default; }
+  #upgrade:enabled { background:var(--accent); color:#07111d; }
+  #update-message { color:var(--mut); font-size:13px; margin:0 0 10px; }
+  #update-message:empty { display:none; }
 </style>
 </head>
 <body>
 <header>
   <h1>ProxyTrace <small>代理流量都去了哪些网站</small></h1>
+  <div class="versions">
+    <span id="version">v__VERSION__</span>
+    <button id="check-update">检查更新</button>
+    <button id="upgrade" disabled title="便携版检查到新版本后可升级">立即升级</button>
+    <a href="https://github.com/__REPO__/releases/latest" target="_blank" rel="noopener" style="color:var(--accent)">发布说明</a>
+  </div>
   <button class="stopbtn" id="stop">⏻ 停止采集并退出</button>
 </header>
 <div class="wrap">
+  <div id="update-message" role="status"></div>
   <details class="storage">
     <summary>数据占用 <strong id="size">读取中…</strong> <span id="keep">保留设置</span></summary>
     <form id="storage-form">
@@ -562,6 +580,76 @@ $("#storage-form").onsubmit = async event => {
 refreshStorage(true);
 setInterval(() => { if (!document.hidden) refreshStorage(); }, 30000);
 
+const checkButton = $("#check-update"), installButton = $("#upgrade"), updateNote = $("#update-message");
+async function updateRequest(action, body = {}) {
+  const response = await fetch("/api/update/" + action, {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+checkButton.onclick = async () => {
+  checkButton.disabled = true;
+  installButton.disabled = true;
+  installButton.textContent = "立即升级";
+  updateNote.textContent = "正在检查 GitHub Releases…";
+  try {
+    const info = await updateRequest("check");
+    updateNote.textContent = `GitHub 最新正式版 ${info.tag}。` +
+      (info.available ? "发现新版本。" : "当前已是最新或更高版本。") +
+      (info.portable ? "" : " 当前为源码版，请通过 Git 更新。");
+    if (info.token) {
+      installButton.disabled = false;
+      installButton.title = "备份并安装新版本";
+      installButton.textContent = "升级到 " + info.tag;
+      installButton.onclick = () => installRelease(info);
+    }
+  } catch (err) {
+    updateNote.textContent = err.message;
+  } finally {
+    checkButton.disabled = false;
+  }
+};
+async function installRelease(info) {
+  if (!confirm(`确认升级到 ${info.tag}？下载校验通过后会暂停采集，备份配置、数据库和程序到 backups 目录，随后重启。已有的保留策略会继续生效。`)) return;
+  checkButton.disabled = installButton.disabled = $("#stop").disabled = true;
+  updateNote.textContent = "正在准备升级…";
+  try {
+    await updateRequest("install", {token:info.token});
+    updateNote.textContent = "请查看升级窗口进度。面板将短暂断开，重启后自动刷新。";
+    const deadline = Date.now() + 300000;
+    const timer = setInterval(async () => {
+      if (Date.now() > deadline) {
+        clearInterval(timer);
+        updateNote.textContent = "正在等待服务恢复，请查看升级窗口后刷新。";
+        resetUpdate();
+        return;
+      }
+      try {
+        const res = await fetch("/api/version", {cache:"no-store"});
+        const state = await res.json();
+        if (state.version !== "__VERSION__") {
+          clearInterval(timer);
+          location.reload();
+        } else if (!state.busy) {
+          clearInterval(timer);
+          updateNote.textContent = "升级未完成，请查看升级窗口。";
+          resetUpdate();
+        }
+      } catch {}
+    }, 2500);
+  } catch (err) {
+    updateNote.textContent = err.message;
+    resetUpdate();
+  }
+}
+function resetUpdate() {
+  installButton.disabled = true;
+  installButton.textContent = "立即升级";
+  checkButton.disabled = $("#stop").disabled = false;
+}
+
 $("#stop").addEventListener("click", async () => {
   if (!confirm("确定要停止采集并退出程序吗？\n停止后将不再记录流量，网页也会失效。")) return;
   try { await fetch("/api/shutdown"); } catch (e) {}
@@ -593,6 +681,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, body: bytes, ctype):
         self.send_response(200)
+        self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -607,7 +696,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path != "/api/retention":
+        if self.path not in ("/api/retention", "/api/update/check", "/api/update/install"):
             self._json({"error": "not found"}, 404)
             return
         origin = f"http://127.0.0.1:{self.server.server_port}"
@@ -620,6 +709,9 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < length <= 512:
                 raise ValueError
             data = json.loads(self.rfile.read(length))
+            if self.path.startswith("/api/update/"):
+                self._update(data)
+                return
             retention.update(self.server.db_path, data["days"], data["cutoff"])
         except (ValueError, TypeError, KeyError):
             self._json({"error": "请检查保留天数及配置文件，刷新后重试。"}, 400)
@@ -632,12 +724,44 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json({"ok": True})
 
+    def _update(self, data):
+        server = self.server
+        if not server.update_lock.acquire(blocking=False):
+            self._json({"error": "正在处理更新，请稍后再试。"}, 409)
+            return
+        try:
+            if server.updating():
+                self._json({"error": "升级正在进行中。"}, 409)
+                return
+            if self.path == "/api/update/check":
+                tag, _, digest = upgrade.latest(include_current=True)
+                portable = bool(getattr(sys, "frozen", False) and server.on_shutdown)
+                token = secrets.token_hex(24) if portable and digest else None
+                server.pending = (token, tag, digest) if token else None
+                self._json(dict(tag=tag, available=bool(digest), portable=portable, token=token))
+                return
+            if not server.pending or not isinstance(data, dict) or data.get("token") != server.pending[0]:
+                self._json({"error": "请先重新检查版本。"}, 409)
+                return
+            _, tag, digest = server.pending
+            server.pending = None
+            server.helper = upgrade.launch_worker(tag, digest)
+            self._json({"ok": True})
+        except (KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError):
+            self._json({"error": "更新失败，请检查 GitHub 连接和安装目录权限后重试。"}, 502)
+        finally:
+            server.update_lock.release()
+
     def do_GET(self):
         u = urlparse(self.path)
         db_path = self.server.db_path
 
         if u.path in ("/", "/index.html"):
-            self._send(PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(PAGE.replace("__VERSION__", __version__).replace("__REPO__", upgrade.REPO).encode("utf-8"), "text/html; charset=utf-8")
+            return
+
+        if u.path == "/api/version":
+            self._json(dict(version=__version__, busy=self.server.updating()))
             return
 
         if u.path == "/api/shutdown":
@@ -798,6 +922,12 @@ class TraceServer(ThreadingHTTPServer):
         super().__init__(addr, Handler)
         self.db_path = db_path
         self.on_shutdown = on_shutdown
+        self.update_lock = threading.Lock()
+        self.pending = None
+        self.helper = None
+
+    def updating(self):
+        return self.helper is not None and self.helper.poll() is None
 
 
 def create_server(cfg, on_shutdown=None):
