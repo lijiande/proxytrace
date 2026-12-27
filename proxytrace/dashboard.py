@@ -747,8 +747,13 @@ class Handler(BaseHTTPRequestHandler):
             server.pending = None
             server.helper = upgrade.launch_worker(tag, digest)
             self._json({"ok": True})
-        except (KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError):
-            self._json({"error": "更新失败，请检查 GitHub 连接和安装目录权限后重试。"}, 502)
+        except (KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError) as exc:
+            if self.path == "/api/update/check":
+                code = getattr(exc, "code", None)
+                detail = f"HTTP {code}" if code else "请检查网络连接及发布包信息"
+                self._json({"error": f"检查 GitHub 版本失败，{detail}。"}, 502)
+            else:
+                self._json({"error": "升级助手启动失败，请检查备份目录权限和可用空间。"}, 502)
         finally:
             server.update_lock.release()
 

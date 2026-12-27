@@ -13,6 +13,7 @@ import time
 import zipfile
 from contextlib import closing
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 from . import __version__
@@ -30,11 +31,37 @@ def version(tag):
     return tuple(map(int, tag.lstrip("v").split(".")))
 
 
+def _public_release():
+    """匿名 API 限流时读取同一仓库的正式发布页，缺失校验值则停止。"""
+    base = f"https://github.com/{REPO}/releases"
+    with urlopen(base + "/latest", timeout=20) as page:
+        prefix = base + "/tag/"
+        if not page.geturl().startswith(prefix):
+            raise ValueError("发布页地址无效")
+        tag = page.geturl()[len(prefix):]
+        version(tag)
+        html = page.read(2 * 1024 * 1024).decode("utf-8")
+    hashes = re.findall(r"<p>SHA-256</p>\s*<p>([a-f0-9]{64})</p>", html)
+    if len(hashes) != 1:
+        raise ValueError("发布页缺少唯一的 SHA-256 校验值")
+    name = f"ProxyTrace-{tag}-windows-x64.zip"
+    return {"tag_name": tag, "assets": [{"name": name, "digest": "sha256:" + hashes[0],
+            "browser_download_url": f"{base}/download/{tag}/{name}"}]}
+
+
 def latest(*, include_current=False):
     request = Request(f"https://api.github.com/repos/{REPO}/releases/latest",
                       headers={"User-Agent": "ProxyTrace/" + __version__})
-    with urlopen(request, timeout=20) as response:
-        release = json.load(response)
+    try:
+        with urlopen(request, timeout=20) as response:
+            release = json.load(response)
+    except HTTPError as error:
+        with error:
+            if error.code != 429 and not (error.code == 403 and (
+                    error.headers.get("X-RateLimit-Remaining") == "0" or
+                    b"rate limit" in error.read(4096).lower())):
+                raise
+        release = _public_release()
     tag = release["tag_name"]
     if release.get("draft") or release.get("prerelease"):
         raise ValueError("无可用正式版本")

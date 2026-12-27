@@ -20,6 +20,24 @@ class UpgradeTest(unittest.TestCase):
         self.temp = self.backup / "temp"
         self.temp.mkdir()
 
+    def test_release_page_on_rate_limit(self):
+        from urllib.error import HTTPError
+        from unittest.mock import MagicMock
+
+        page = MagicMock()
+        page.__enter__.return_value = page
+        page.geturl.return_value = f"https://github.com/{upgrade.REPO}/releases/tag/v9.8.7"
+        page.read.return_value = b"<p>SHA-256</p>\n<p>" + b"a"*64 + b"</p>"
+        limit = HTTPError("test", 403, "limited", {"X-RateLimit-Remaining": "0"}, io.BytesIO())
+        with patch.object(upgrade, "urlopen", side_effect=[limit, page]):
+            tag, url, digest = upgrade.latest()
+            self.assertEqual(tag, "v9.8.7")
+            self.assertTrue(url.endswith("/v9.8.7/ProxyTrace-v9.8.7-windows-x64.zip"))
+            self.assertEqual(digest, "a"*64)
+        page.read.return_value = b"missing checksum"
+        with patch.object(upgrade, "urlopen", return_value=page), self.assertRaises(ValueError):
+            upgrade._public_release()
+
     def test_versions(self):
         self.assertGreater(upgrade.version("v0.10.0"), upgrade.version("0.9.0"))
         with self.assertRaises(ValueError):
