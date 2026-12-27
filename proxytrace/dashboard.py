@@ -245,8 +245,8 @@ function pct(a, b) { return b > 0 ? (a/b*100).toFixed(1) + "%" : "0%"; }
 const pad = n => String(n).padStart(2, "0");
 const localDate = d => d.toLocaleDateString("sv");
 for (let h = 0; h < 24; h++) {
-  $("#from-hour").add(new Option(pad(h)+":00", pad(h)));
-  $("#to-hour").add(new Option(pad(h)+":59", pad(h)));
+  $("#from-hour").add(new Option(pad(h)+":00:00", pad(h)));
+  $("#to-hour").add(new Option(pad(h)+":59:59", pad(h)));
 }
 
 function setPeriod(name) {
@@ -263,7 +263,7 @@ function setPeriod(name) {
   $("#date").value = localDate(first);
   $("#end").value = localDate(last);
   $("#from-hour").value = name === "24" ? pad(first.getHours()) : "00";
-  $("#to-hour").value = ["today","24"].includes(name) ? pad(last.getHours()) : "23";
+  $("#to-hour").value = name === "24" ? pad(last.getHours()) : "23";
   highlightPeriod();
 }
 
@@ -408,7 +408,7 @@ async function loadDashboard() {
     const picker = $("#trend-key");
     picker.replaceChildren(new Option("全部",""), ...data.keys.map(k => new Option(k || "（空）","key:"+k)));
     picker.value = selected;
-    $("#period-title").textContent = `${start.replace("T"," ")}:00 — ${end.replace("T"," ")}:59`;
+    $("#period-title").textContent = `${start.replace("T"," ")}:00:00 — ${end.replace("T"," ")}:59:59`;
     $("#legend-proxy").hidden = proxied === "0";
     $("#legend-direct").hidden = proxied === "1";
     render(data);
