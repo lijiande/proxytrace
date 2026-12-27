@@ -2,10 +2,10 @@
 setlocal
 
 title ProxyTrace Manager
-if exist "%~dp0ProxyTrace.exe" (
-    "%~dp0ProxyTrace.exe" manage
-) else (
+if exist "%~dp0run.py" (
     python.exe "%~dp0run.py" manage
+) else (
+    "%~dp0ProxyTrace.exe" manage
 )
 set "proxyTraceExit=%errorlevel%"
 

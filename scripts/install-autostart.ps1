@@ -1,6 +1,9 @@
 ﻿# 在「开始 - 启动」文件夹创建快捷方式，实现开机登录后自动后台启动
 # ProxyTrace（采集 + 网页面板）。本脚本只设置自启，不会立即启动。
 $ErrorActionPreference = "Stop"
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\run.py')) {
+    throw '源码版禁止修改开机自启，请使用便携版管理菜单。'
+}
 
 $projDir = Split-Path -Parent $PSScriptRoot
 $vbs     = Join-Path $projDir "启动.vbs"

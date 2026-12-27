@@ -92,6 +92,45 @@ def _test_connection():
         print("请确认 Clash Verge Rev 正在运行；若用 TCP 方式，请在 config.json 配置 controller_url/secret。")
 
 
+def _source_panel():
+    import json
+    from proxytrace.config import config_path
+
+    with open(config_path(), encoding="utf-8") as stream:
+        cfg = json.load(stream)
+    port = cfg.get("dashboard_port") if isinstance(cfg, dict) else None
+    if type(port) is not int:
+        raise ValueError("请在源码目录的 config.json 中指定独立的 dashboard_port。")
+    if not 1 <= port <= 65535 or port == 8788:
+        raise ValueError("源码版禁止使用便携版端口 8788，请在 config.json 设置独立端口（如 18788）。")
+    return f"http://127.0.0.1:{port}"
+
+
+def _stop_source():
+    import json
+    from urllib.request import ProxyHandler, build_opener
+    from proxytrace.app import pid_file
+
+    try:
+        url = _source_panel()
+        with open(pid_file(), encoding="utf-8") as stream:
+            pid = int(stream.read().strip())
+        local = build_opener(ProxyHandler({}))
+        with local.open(url + "/api/version", timeout=3) as response:
+            info = json.load(response)
+        if pid <= 0 or not isinstance(info, dict) or info.get("source_pid") != pid:
+            print("目标实例与当前源码目录不匹配，已取消停止。")
+            return 1
+        with local.open(url + "/api/shutdown", timeout=5) as response:
+            if not json.load(response).get("ok"):
+                return 1
+        print("已请求停止当前源码实例。")
+        return 0
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"无法确认源码实例，已取消停止：{exc}")
+        return 1
+
+
 def _manage():
     """由根目录批处理打开的 Windows 管理菜单。"""
     import json
@@ -102,8 +141,12 @@ def _manage():
     from proxytrace.config import load_config, project_root
 
     root = project_root()
-    print("""1. 添加开机自启
-2. 移除开机自启
+    portable = getattr(sys, "frozen", False)
+    if portable:
+        print("1. 添加开机自启\n2. 移除开机自启")
+    else:
+        print("【源码版】开机自启由便携版管理，选项 1、2 已禁用。")
+    print("""
 3. 启动采集
 4. 停止采集
 5. 打开网页面板
@@ -117,6 +160,14 @@ def _manage():
         return 1
 
     try:
+        if not portable:
+            if choice in ("1", "2"):
+                print("源码版已禁止修改开机自启。")
+                return 1
+            if choice == "4":
+                return _stop_source()
+            if choice in ("3", "5"):
+                panel_url = _source_panel()
         if choice == "6":
             from proxytrace.upgrade import check_update
             return check_update()
@@ -134,7 +185,8 @@ def _manage():
             print("已发出启动请求。面板就绪后会自动打开。")
             return 0
 
-        panel_url = f"http://127.0.0.1:{int(load_config()['dashboard_port'])}"
+        if portable:
+            panel_url = f"http://127.0.0.1:{int(load_config()['dashboard_port'])}"
         opener = build_opener(ProxyHandler({}))
         try:
             with opener.open(panel_url, timeout=3) as response:
@@ -178,6 +230,8 @@ def main():
         from proxytrace import app
         app.run()
     elif cmd == "stop":
+        if not getattr(sys, "frozen", False):
+            raise SystemExit(_stop_source())
         _stop()
     elif cmd == "collect":
         from proxytrace import collector

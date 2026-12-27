@@ -7,6 +7,7 @@ import datetime
 import json
 import sqlite3
 import sys
+import os
 import secrets
 import threading
 import webbrowser
@@ -766,7 +767,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if u.path == "/api/version":
-            self._json(dict(version=__version__, busy=self.server.updating()))
+            state = dict(version=__version__, busy=self.server.updating())
+            if self.server.on_shutdown and not getattr(sys, "frozen", False):
+                state["source_pid"] = os.getpid()
+            self._json(state)
             return
 
         if u.path == "/api/shutdown":
